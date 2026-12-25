@@ -537,42 +537,100 @@ fn place_dir(job: &Arc<Job>, src: &Path, dst: &Path, mv: bool, merge: bool) -> R
     Ok(dst.to_path_buf())
 }
 
+// Copy into a directory that only this operation owns. The final path stays
+// untouched until the transfer succeeds, and cleanup can never remove a file
+// that was already there (or one created by another application).
+struct CopyScratch(PathBuf);
+
+impl CopyScratch {
+    fn new(folder: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        static NEXT_COPY: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let n = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
+            let p = folder.join(format!(".lunar-copy-{}-{n}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for CopyScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn stage_copy(
+    job: &Arc<Job>,
+    dst: &Path,
+    overwrite: bool,
+    transfer: impl FnOnce(&Path) -> Result<(), E>,
+) -> Result<(), E> {
+    job.check()?;
+    let scratch = CopyScratch::new(&parent(dst))?;
+    let staged = scratch.0.join("item");
+    let result = transfer(&staged);
+    job.check()?;
+    result?;
+    if overwrite {
+        fs::rename(&staged, dst)?;
+    } else {
+        // Keep Both and ordinary copies must not clobber a file that appears
+        // after the initial conflict check.
+        use std::os::unix::ffi::OsStrExt;
+        let src = std::ffi::CString::new(staged.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
+        let dst = std::ffi::CString::new(dst.as_os_str().as_bytes()).map_err(std::io::Error::from)?;
+        let r = unsafe {
+            libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
 fn place_leaf(job: &Arc<Job>, src: &Path, dst: &Path, st: &fs::Metadata, mv: bool, overwrite: bool) -> Result<PathBuf, E> {
     job.p.lock().unwrap().current = file_name(src);
+    job.check()?;
     if st.file_type().is_symlink() {
-        if overwrite && exists(dst) {
-            fs::remove_file(dst)?;
-        }
-        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
         if mv {
+            if overwrite && exists(dst) {
+                fs::remove_file(dst)?;
+            }
+            std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
             fs::remove_file(src)?;
+        } else {
+            stage_copy(job, dst, overwrite, |staged| {
+                std::os::unix::fs::symlink(fs::read_link(src)?, staged)?;
+                Ok(())
+            })?;
         }
         return Ok(dst.to_path_buf());
     }
-    let mut flags = gio::FileCopyFlags::ALL_METADATA | gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
-    if overwrite {
-        flags |= gio::FileCopyFlags::OVERWRITE;
-    }
-    let (gs, gd) = (gio::File::for_path(src), gio::File::for_path(dst));
+    let flags = gio::FileCopyFlags::ALL_METADATA | gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
+    let gs = gio::File::for_path(src);
     let mut seen = 0i64;
     let mut progress = |cur: i64, _total: i64| {
         job.p.lock().unwrap().done += (cur - seen).max(0) as u64;
         seen = cur;
         tick(job);
     };
-    let r = if mv {
-        gs.move_(&gd, flags, Some(&job.cancel), Some(&mut progress))
-    } else {
-        gs.copy(&gd, flags, Some(&job.cancel), Some(&mut progress))
-    };
-    if let Err(e) = r {
-        if job.cancel.is_cancelled() {
-            if !mv && exists(dst) {
-                let _ = fs::remove_file(dst);
-            }
-            return Err(E::Cancelled);
+    if mv {
+        let flags = if overwrite { flags | gio::FileCopyFlags::OVERWRITE } else { flags };
+        if let Err(e) = gs.move_(&gio::File::for_path(dst), flags, Some(&job.cancel), Some(&mut progress)) {
+            job.check()?;
+            return Err(e.into());
         }
-        return Err(e.into());
+    } else {
+        stage_copy(job, dst, overwrite, |staged| {
+            gs.copy(&gio::File::for_path(staged), flags, Some(&job.cancel), Some(&mut progress))?;
+            Ok(())
+        })?;
     }
     job.p.lock().unwrap().done += (st.len() as i64 - seen).max(0) as u64;
     Ok(dst.to_path_buf())
@@ -931,6 +989,106 @@ mod tests {
         let j = run(JobKind::Copy, vec![t.p("in/a.txt")], Some(t.p("out")));
         assert_eq!(j.state(), State::Cancelled);
         assert_eq!(t.read("out/a.txt"), "OLD");
+    }
+
+    fn leaf_job(kind: JobKind) -> Arc<Job> {
+        Arc::new(Job {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed), win: 0, kind,
+            sources: vec![], dest: None, cancel: gio::Cancellable::new(),
+            p: Mutex::new(Prog::default()), state: Mutex::new(State::Running),
+            started: Instant::now(), last_tick: Mutex::new(Instant::now()),
+        })
+    }
+
+    #[test]
+    fn cancelled_leaf_copy_does_not_remove_existing_destination() {
+        let t = Tmp::new();
+        let src = t.write("src", "NEW");
+        let dst = t.write("dst", "KEEP");
+        let st = fs::symlink_metadata(&src).unwrap();
+        let job = leaf_job(JobKind::Copy);
+        job.cancel.cancel();
+        // Cancellation can occur after place() has checked the token but before
+        // GIO starts the transfer.
+        assert!(matches!(place_leaf(&job, &src, &dst, &st, false, true), Err(E::Cancelled)));
+        assert_eq!(t.read("dst"), "KEEP");
+        assert_eq!(t.read("src"), "NEW");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_staged_copy_preserves_previous_file_and_cleans_partial_output() {
+        let t = Tmp::new();
+        let dst = t.write("dst", "OLD");
+        let job = leaf_job(JobKind::Copy);
+        let r = stage_copy(&job, &dst, true, |staged| {
+            fs::write(staged, "partial")?;
+            Err(E::Msg("simulated write failure".into()))
+        });
+        assert!(matches!(r, Err(E::Msg(_))));
+        assert_eq!(t.read("dst"), "OLD");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancellation_before_publishing_staged_copy_preserves_previous_file() {
+        let t = Tmp::new();
+        let dst = t.write("dst", "OLD");
+        let job = leaf_job(JobKind::Copy);
+        let r = stage_copy(&job, &dst, true, |staged| {
+            fs::write(staged, "NEW")?;
+            job.cancel.cancel();
+            Ok(())
+        });
+        assert!(matches!(r, Err(E::Cancelled)));
+        assert_eq!(t.read("dst"), "OLD");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn staged_copy_never_clobbers_file_that_arrived_without_overwrite_permission() {
+        let t = Tmp::new();
+        let dst = t.p("dst");
+        let job = leaf_job(JobKind::Copy);
+        let r = stage_copy(&job, &dst, false, |staged| {
+            fs::write(staged, "NEW")?;
+            fs::write(&dst, "OTHER")?;
+            Ok(())
+        });
+        assert!(matches!(r, Err(E::Msg(_))));
+        assert_eq!(t.read("dst"), "OTHER");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancelled_symlink_copy_keeps_previous_file() {
+        let t = Tmp::new();
+        let src = t.p("src");
+        std::os::unix::fs::symlink("target", &src).unwrap();
+        let dst = t.write("dst", "OLD");
+        let st = fs::symlink_metadata(&src).unwrap();
+        let job = leaf_job(JobKind::Copy);
+        job.cancel.cancel();
+        assert!(matches!(place_leaf(&job, &src, &dst, &st, false, true), Err(E::Cancelled)));
+        assert_eq!(t.read("dst"), "OLD");
+        assert_eq!(fs::read_link(src).unwrap(), PathBuf::from("target"));
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn staged_copy_replaces_regular_file_or_symlink_without_touching_link_target() {
+        let t = Tmp::new();
+        let src = t.write("src", "NEW");
+        t.write("target", "KEEP");
+        let dst = t.p("dst");
+        std::os::unix::fs::symlink("target", &dst).unwrap();
+        let st = fs::symlink_metadata(&src).unwrap();
+        let job = leaf_job(JobKind::Copy);
+        assert!(place_leaf(&job, &src, &dst, &st, false, true).is_ok());
+        assert!(!fs::symlink_metadata(&dst).unwrap().file_type().is_symlink());
+        assert_eq!(t.read("dst"), "NEW");
+        assert_eq!(t.read("target"), "KEEP");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 3);
     }
 
     #[test]
