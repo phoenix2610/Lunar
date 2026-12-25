@@ -1,7 +1,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -230,12 +229,144 @@ fn run_quiet(cmd: &mut Command, secs: u64) -> bool {
     }
 }
 
+#[cfg(test)]
+mod freedesktop_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use gtk::gdk_pixbuf::Colorspace;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        dir: PathBuf,
+        path: PathBuf,
+        uri: String,
+        mtime: i64,
+        size: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!("lunar-fd-thumb-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("original with spaces.pdf");
+            fs::write(&path, b"source").unwrap();
+            let original = fs::metadata(&path).unwrap();
+            let uri = model::uri(&path);
+            Self { dir, path, uri, mtime: original.mtime(), size: original.len() }
+        }
+
+        fn cache_path(&self, flavor: &str) -> PathBuf {
+            let base = self.dir.join(flavor);
+            fs::create_dir_all(&base).unwrap();
+            base.join(format!("{}.png", md5(self.uri.as_bytes())))
+        }
+
+        fn thumbnail(&self, flavor: &str, color: u32, uri: Option<&str>, mtime: Option<&str>, size: Option<&str>) {
+            let pb = Pixbuf::new(Colorspace::Rgb, false, 8, 32, 24).unwrap();
+            pb.fill(color);
+            let mut options = Vec::new();
+            if let Some(uri) = uri { options.push(("tEXt::Thumb::URI", uri)); }
+            if let Some(mtime) = mtime { options.push(("tEXt::Thumb::MTime", mtime)); }
+            if let Some(size) = size { options.push(("tEXt::Thumb::Size", size)); }
+            pb.savev(self.cache_path(flavor), "png", &options).unwrap();
+        }
+
+        fn valid(&self, flavor: &str, color: u32) {
+            self.thumbnail(flavor, color, Some(&self.uri), Some(&self.mtime.to_string()), Some(&self.size.to_string()));
+        }
+
+        fn lookup(&self, flavors: &[&str]) -> Option<Pixbuf> {
+            fd_thumb_from(&self.dir, &self.path, self.mtime, flavors, 16)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn valid_thumbnail_is_scaled_and_loaded() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        let pb = f.lookup(&["large"]).unwrap();
+        assert_eq!((pb.width(), pb.height()), (16, 12));
+        assert_eq!(&pb.read_pixel_bytes()[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn accepts_valid_thumbnail_even_if_cache_file_timestamp_is_older() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        let file = fs::File::open(f.cache_path("large")).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))).unwrap();
+        assert!(f.lookup(&["large"]).is_some());
+    }
+
+    #[test]
+    fn rejects_newly_written_thumbnail_for_old_or_newer_original_version() {
+        let f = Fixture::new();
+        for mtime in [f.mtime - 10, f.mtime + 10] {
+            f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime.to_string()), None);
+            assert!(f.lookup(&["large"]).is_none());
+        }
+    }
+
+    #[test]
+    fn requires_matching_uri_and_mtime() {
+        let f = Fixture::new();
+        let mtime = f.mtime.to_string();
+        f.thumbnail("large", 0xff0000ff, Some("file:///other.pdf"), Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, None, Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), None, None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some("invalid"), None);
+        assert!(f.lookup(&["large"]).is_none());
+    }
+
+    #[test]
+    fn checks_original_size_when_present() {
+        let f = Fixture::new();
+        let mtime = f.mtime.to_string();
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("123"));
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("invalid"));
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_some());
+    }
+
+    #[test]
+    fn skips_stale_and_corrupt_higher_resolution_caches() {
+        let f = Fixture::new();
+        f.thumbnail("x-large", 0xff0000ff, Some(&f.uri), Some(&(f.mtime - 10).to_string()), None);
+        f.valid("normal", 0x00ff00ff);
+        fs::write(f.cache_path("large"), b"not a PNG").unwrap();
+        let pb = f.lookup(&["x-large", "large", "normal"]).unwrap();
+        assert_eq!(&pb.read_pixel_bytes()[..3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn does_not_use_thumbnail_after_original_is_removed() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        fs::remove_file(&f.path).unwrap();
+        assert!(f.lookup(&["large"]).is_none());
+    }
+}
+
 pub fn fd_thumb(path: &Path, mtime: i64, flavors: &[&str], px: i32) -> Option<Decoded> {
     let base = glib::user_cache_dir().join("thumbnails");
     fd_thumb_from(&base, path, mtime, flavors, px).as_ref().map(decode)
 }
 
 fn fd_thumb_from(base: &Path, path: &Path, mtime: i64, flavors: &[&str], px: i32) -> Option<Pixbuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     // The global thumbnail cache must not expose previews of unreadable originals.
     // Open nonblocking so an entry replaced by a FIFO does not stall this worker.
     if !std::fs::metadata(path).ok()?.is_file() {
@@ -641,134 +772,4 @@ pub fn codec(name: Option<&str>) -> String {
         _ => return n.to_uppercase(),
     }
     .into()
-}
-
-#[cfg(test)]
-mod freedesktop_tests {
-    use super::*;
-    use gtk::gdk_pixbuf::Colorspace;
-    use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct Fixture {
-        dir: PathBuf,
-        path: PathBuf,
-        uri: String,
-        mtime: i64,
-        size: u64,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!("lunar-fd-thumb-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir(&dir).unwrap();
-            let path = dir.join("original with spaces.pdf");
-            fs::write(&path, b"source").unwrap();
-            let original = fs::metadata(&path).unwrap();
-            let uri = model::uri(&path);
-            Self { dir, path, uri, mtime: original.mtime(), size: original.len() }
-        }
-
-        fn cache_path(&self, flavor: &str) -> PathBuf {
-            let base = self.dir.join(flavor);
-            fs::create_dir_all(&base).unwrap();
-            base.join(format!("{}.png", md5(self.uri.as_bytes())))
-        }
-
-        fn thumbnail(&self, flavor: &str, color: u32, uri: Option<&str>, mtime: Option<&str>, size: Option<&str>) {
-            let pb = Pixbuf::new(Colorspace::Rgb, false, 8, 32, 24).unwrap();
-            pb.fill(color);
-            let mut options = Vec::new();
-            if let Some(uri) = uri { options.push(("tEXt::Thumb::URI", uri)); }
-            if let Some(mtime) = mtime { options.push(("tEXt::Thumb::MTime", mtime)); }
-            if let Some(size) = size { options.push(("tEXt::Thumb::Size", size)); }
-            pb.savev(self.cache_path(flavor), "png", &options).unwrap();
-        }
-
-        fn valid(&self, flavor: &str, color: u32) {
-            self.thumbnail(flavor, color, Some(&self.uri), Some(&self.mtime.to_string()), Some(&self.size.to_string()));
-        }
-
-        fn lookup(&self, flavors: &[&str]) -> Option<Pixbuf> {
-            fd_thumb_from(&self.dir, &self.path, self.mtime, flavors, 16)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[test]
-    fn valid_thumbnail_is_scaled_and_loaded() {
-        let f = Fixture::new();
-        f.valid("large", 0xff0000ff);
-        let pb = f.lookup(&["large"]).unwrap();
-        assert_eq!((pb.width(), pb.height()), (16, 12));
-        assert_eq!(&pb.read_pixel_bytes()[..3], &[255, 0, 0]);
-    }
-
-    #[test]
-    fn accepts_valid_thumbnail_even_if_cache_file_timestamp_is_older() {
-        let f = Fixture::new();
-        f.valid("large", 0xff0000ff);
-        let file = fs::File::open(f.cache_path("large")).unwrap();
-        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))).unwrap();
-        assert!(f.lookup(&["large"]).is_some());
-    }
-
-    #[test]
-    fn rejects_newly_written_thumbnail_for_old_or_newer_original_version() {
-        let f = Fixture::new();
-        for mtime in [f.mtime - 10, f.mtime + 10] {
-            f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime.to_string()), None);
-            assert!(f.lookup(&["large"]).is_none());
-        }
-    }
-
-    #[test]
-    fn requires_matching_uri_and_mtime() {
-        let f = Fixture::new();
-        let mtime = f.mtime.to_string();
-        f.thumbnail("large", 0xff0000ff, Some("file:///other.pdf"), Some(&mtime), None);
-        assert!(f.lookup(&["large"]).is_none());
-        f.thumbnail("large", 0xff0000ff, None, Some(&mtime), None);
-        assert!(f.lookup(&["large"]).is_none());
-        f.thumbnail("large", 0xff0000ff, Some(&f.uri), None, None);
-        assert!(f.lookup(&["large"]).is_none());
-        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some("invalid"), None);
-        assert!(f.lookup(&["large"]).is_none());
-    }
-
-    #[test]
-    fn checks_original_size_when_present() {
-        let f = Fixture::new();
-        let mtime = f.mtime.to_string();
-        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("123"));
-        assert!(f.lookup(&["large"]).is_none());
-        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("invalid"));
-        assert!(f.lookup(&["large"]).is_none());
-        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), None);
-        assert!(f.lookup(&["large"]).is_some());
-    }
-
-    #[test]
-    fn skips_stale_and_corrupt_higher_resolution_caches() {
-        let f = Fixture::new();
-        f.thumbnail("x-large", 0xff0000ff, Some(&f.uri), Some(&(f.mtime - 10).to_string()), None);
-        f.valid("normal", 0x00ff00ff);
-        fs::write(f.cache_path("large"), b"not a PNG").unwrap();
-        let pb = f.lookup(&["x-large", "large", "normal"]).unwrap();
-        assert_eq!(&pb.read_pixel_bytes()[..3], &[0, 255, 0]);
-    }
-
-    #[test]
-    fn does_not_use_thumbnail_after_original_is_removed() {
-        let f = Fixture::new();
-        f.valid("large", 0xff0000ff);
-        fs::remove_file(&f.path).unwrap();
-        assert!(f.lookup(&["large"]).is_none());
-    }
 }
