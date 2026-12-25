@@ -11,12 +11,15 @@ STATE="$CONF/lunar/previous-file-manager"
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     prev="$(cat "$STATE" 2>/dev/null || true)"
-    if [[ -n "$prev" && "$prev" != "lunar.desktop" ]]; then
+    current="$(xdg-mime query default inode/directory 2>/dev/null || true)"
+    # Respect a default the user selected after installing Lunar.
+    if [[ "$current" == "lunar.desktop" && -n "$prev" && "$prev" != "lunar.desktop" ]]; then
         xdg-mime default "$prev" inode/directory
     fi
-    rm -f "$DBUS/org.freedesktop.FileManager1.service" "$APPS/lunar.desktop" "$BIN/lunar"
+    rm -f "$DBUS/org.freedesktop.FileManager1.service" "$APPS/lunar.desktop" "$BIN/lunar" "$STATE"
     update-desktop-database "$APPS" 2>/dev/null || true
-    echo "lunar is no longer the file manager — folders open with ${prev:-the system default} again."
+    current="$(xdg-mime query default inode/directory 2>/dev/null || true)"
+    echo "lunar is no longer the file manager — folders open with ${current:-the system default} again."
     echo "(Quit lunar's background service if it is running: it exits when its last window closes.)"
     exit 0
 fi
@@ -24,11 +27,28 @@ fi
 mkdir -p "$APPS" "$DBUS" "$BIN" "$(dirname "$STATE")"
 chmod +x "$HERE/lunar"
 
-if [[ ! -s "$STATE" ]]; then
-    prev="$(xdg-mime query default inode/directory 2>/dev/null || true)"
-    [[ "$prev" == "lunar.desktop" ]] && prev=""
+prev="$(xdg-mime query default inode/directory 2>/dev/null || true)"
+if [[ "$prev" != "lunar.desktop" ]]; then
     printf '%s\n' "$prev" > "$STATE"
 fi
+
+desktop_exec_path() {
+    local value="$1"
+    # Keep simple paths unquoted for xdg-utils versions which look up the
+    # executable by splitting Exec on whitespace.
+    if [[ "$value" =~ ^[-a-zA-Z0-9_./]+$ ]]; then
+        printf '%s' "$value"
+        return
+    fi
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\$/\\\$}"
+    value="${value//\`/\\\`}"
+    value="${value//%/%%}"
+    value="${value//\\/\\\\}"
+    printf '"%s"' "$value"
+}
+exec_path="$(desktop_exec_path "$BIN/lunar")"
 
 desktop() {
 cat <<EOF
@@ -38,7 +58,7 @@ Version=1.0
 Name=lunar
 GenericName=File Manager
 Comment=Holographic file manager with a native terminal
-Exec=$HERE/lunar %U
+Exec=$exec_path %U
 Icon=$HERE/lunar.svg
 Terminal=false
 Categories=Utility;FileTools;FileManager;GTK;
@@ -50,13 +70,15 @@ Actions=new-window;
 
 [Desktop Action new-window]
 Name=New Window
-Exec=$HERE/lunar
+Exec=$exec_path
 EOF
 }
 desktop > "$APPS/lunar.desktop"
 desktop > "$HERE/lunar.desktop"
 
-printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=%s/lunar --service\n' "$HERE" \
+dbus_path="$BIN/lunar"
+dbus_path="${dbus_path//\'/\'\\\'\'}"
+printf "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec='%s' --service\n" "$dbus_path" \
     > "$DBUS/org.freedesktop.FileManager1.service"
 
 ln -sf "$HERE/lunar" "$BIN/lunar"
