@@ -346,6 +346,35 @@ fn uca_type(path: &Path, is_dir: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
+mod glob_tests {
+    use super::fnmatch;
+
+    #[test]
+    fn wildcard_and_character_class_semantics() {
+        for (name, pattern, expected) in [
+            ("", "", true), ("", "*", true), ("", "?", false),
+            ("photo.JPG", "*.JPG", true), ("photo.JPG", "*.jpg", false),
+            ("aβc", "a?c", true), ("aβc", "a[α-γ]c", true),
+            ("ac", "[!b]c", true), ("bc", "[^b]c", false),
+            ("]", "[]]", true), ("[", "[", true), ("[]", "[]", true),
+            ("x", "[z-a]", false), ("x", "[!z-a]", true),
+            ("a-b", "a[-]b", true), ("abc", "**a**b**c*", true),
+            ("abc", "a*b*d", false), ("file.txt", "*.txt;*.md", false),
+        ] {
+            assert_eq!(fnmatch(name, pattern), expected, "{name:?} {pattern:?}");
+        }
+    }
+
+    #[test]
+    fn long_nonmatching_wildcard_pattern_finishes() {
+        let name = "a".repeat(160);
+        let pattern = "*a".repeat(80) + "b";
+        assert!(!fnmatch(&name, &pattern));
+        assert!(fnmatch(&name, &("*a".repeat(80) + "*")));
+    }
+}
+
 // Match custom-action file patterns without recursively retrying every split of
 // a wildcard. The menu runs this for each selected file on the GTK thread.
 pub fn fnmatch(name: &str, pat: &str) -> bool {
@@ -622,35 +651,5 @@ pub fn start_for(arg: &str) -> (PathBuf, Option<String>) {
         (parent(&p), Some(file_name(&p)))
     } else {
         (model::home(), None)
-    }
-}
-
-
-#[cfg(test)]
-mod glob_tests {
-    use super::fnmatch;
-
-    #[test]
-    fn wildcard_and_character_class_semantics() {
-        for (name, pattern, expected) in [
-            ("", "", true), ("", "*", true), ("", "?", false),
-            ("photo.JPG", "*.JPG", true), ("photo.JPG", "*.jpg", false),
-            ("aβc", "a?c", true), ("aβc", "a[α-γ]c", true),
-            ("ac", "[!b]c", true), ("bc", "[^b]c", false),
-            ("]", "[]]", true), ("[", "[", true), ("[]", "[]", true),
-            ("x", "[z-a]", false), ("x", "[!z-a]", true),
-            ("a-b", "a[-]b", true), ("abc", "**a**b**c*", true),
-            ("abc", "a*b*d", false), ("file.txt", "*.txt;*.md", false),
-        ] {
-            assert_eq!(fnmatch(name, pattern), expected, "{name:?} {pattern:?}");
-        }
-    }
-
-    #[test]
-    fn long_nonmatching_wildcard_pattern_finishes() {
-        let name = "a".repeat(160);
-        let pattern = "*a".repeat(80) + "b";
-        assert!(!fnmatch(&name, &pattern));
-        assert!(fnmatch(&name, &("*a".repeat(80) + "*")));
     }
 }
