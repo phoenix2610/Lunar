@@ -65,7 +65,18 @@ impl Win {
             PaneKind::Preview => self.render_preview(&mut s, &pt, w, h, &mut hits, &hover, scroll, mx, ps.content_h),
         };
         ps.hits = hits;
+        ps.hits_scroll = scroll;
         ps.content_h = if content > 0.0 { content } else { h };
+        if pane.kind == PaneKind::Side && pane.da.has_focus() {
+            if let Some(&(_, (x, y, rw, rh))) = ps.cursor.as_ref().and_then(|c| ps.hits.iter().find(|(h, _)| h == c)) {
+                rrect(cr, x + 0.5, y + 0.5, rw - 1.0, rh - 1.0, 6.0);
+                setc(cr, ACC, 0.08);
+                fill_p(cr);
+                cr.set_line_width(1.0);
+                setc(cr, ACC, 0.75);
+                stroke(cr);
+            }
+        }
         if pane.kind == PaneKind::Side {
             let top = (ps.content_h - h).max(0.0);
             if ps.scroll > top {

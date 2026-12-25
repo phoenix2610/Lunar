@@ -166,6 +166,11 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
 | **Split view** | | | |
 | `Ctrl+\` | split / unsplit | `Tab` · click | other pane |
 | `Shift+F5` · `Shift+F6` | copy · move into the other pane's folder | `×` · middle-click a pane's title | close that pane |
+| **Sidebar** | | | |
+| `Ctrl+B` | files ⇄ sidebar | `↑ ↓` · `PgUp / PgDn` · `Home / End` | move |
+| `Enter` | open, back to the files | `→` · `Space` | open, stay in the sidebar |
+| `Ctrl+Enter` | open in a new tab | `←` · `→` on This PC / Network | collapse · expand (`←` on a drive jumps to its section) |
+| `Delete` | unpin a pinned folder | `Esc` · `Tab` | back to the files |
 
 Drag rows out to a browser or the terminal; drop files in to copy (Shift: move, Ctrl+Shift: link).
 Settings persist in `~/.config/lunar.json`.

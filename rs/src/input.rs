@@ -137,6 +137,19 @@ pub fn connect(w: &Rc<Win>) {
     }
     {
         let weak = weak.clone();
+        w.side.da.connect_focus_in_event(move |_, _| {
+            if let Some(w) = weak.upgrade() {
+                w.side_focus_in();
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    w.side.da.connect_focus_out_event(|da, _| {
+        da.queue_draw();
+        glib::Propagation::Proceed
+    });
+    {
+        let weak = weak.clone();
         w.preview.da.connect_button_press_event(move |_, ev| with!(weak, w, w.preview_press(ev), glib::Propagation::Proceed));
     }
     {
@@ -722,6 +735,10 @@ impl Win {
         }
         let (x, y) = ev.position();
         let Some(h) = self.side.hit(x, y) else { return glib::Propagation::Proceed };
+        if !matches!(h, Hit::Eject(_)) {
+            self.side.st.borrow_mut().cursor = Some(h.clone());
+            self.side.queue_draw();
+        }
         if ev.button() == 3 {
             self.side_menu(&h, ev);
             return glib::Propagation::Stop;
@@ -765,6 +782,180 @@ impl Win {
             _ => {}
         }
         glib::Propagation::Stop
+    }
+
+    /// Sidebar rows the keyboard cursor can sit on, top to bottom (eject buttons are part of their drive row).
+    fn side_rows(&self) -> Vec<(Hit, Rect)> {
+        self.side.st.borrow().hits.iter().filter(|(h, _)| !matches!(h, Hit::Eject(_))).cloned().collect()
+    }
+
+    /// On focus, keep the cursor where it was if that row still exists, else put it on the current location.
+    fn side_focus_in(self: &Rc<Self>) {
+        let rows = self.side_rows();
+        let keep = self.side.st.borrow().cursor.as_ref().is_some_and(|c| rows.iter().any(|(h, _)| h == c));
+        if !keep {
+            let (here, recent) = {
+                let s = self.st();
+                let t = s.t();
+                (if t.virt.is_some() { None } else { Some(t.cwd.clone()) }, t.virt.as_ref().is_some_and(|v| !v.search))
+            };
+            let pick = rows
+                .iter()
+                .find(|(h, _)| match h {
+                    Hit::Place(p) | Hit::Bookmark(p) | Hit::Device(p) | Hit::Net(p) => here.as_ref() == Some(p),
+                    Hit::Recent => recent,
+                    _ => false,
+                })
+                .or(rows.first())
+                .map(|(h, _)| h.clone());
+            self.side.st.borrow_mut().cursor = pick;
+        }
+        self.side_show_cursor();
+        self.cv().queue_draw();
+    }
+
+    /// Hand focus back to the file view, with its keyboard cursor visible.
+    fn side_leave(self: &Rc<Self>) {
+        self.st().kbd = true;
+        self.cv().grab_focus();
+        self.cv().queue_draw();
+    }
+
+    /// Scroll the sidebar so the cursor row is fully visible.
+    fn side_show_cursor(&self) {
+        let h = self.side.da.allocated_height() as f64;
+        {
+            let mut st = self.side.st.borrow_mut();
+            let row = st.cursor.as_ref().and_then(|c| st.hits.iter().find(|(x, _)| x == c)).map(|(_, r)| *r);
+            if let Some((_, y, _, rh)) = row {
+                let y = y + st.hits_scroll; // content coordinates, valid even if a repaint is pending
+                let top = (st.content_h - h).max(0.0);
+                let s = st.scroll;
+                let s = if y - 8.0 < s {
+                    y - 8.0
+                } else if y + rh + 8.0 > s + h {
+                    y + rh + 8.0 - h
+                } else {
+                    s
+                };
+                st.scroll = s.clamp(0.0, top);
+            }
+        }
+        self.side.queue_draw();
+    }
+
+    fn side_toggle_section(&self, key: &str, open: Option<bool>) {
+        let is_open = !cfg_get(|c| c.collapsed.iter().any(|k| k == key));
+        if open == Some(is_open) {
+            return;
+        }
+        cfg_set(|c| {
+            if is_open {
+                c.collapsed.push(key.to_string());
+            } else {
+                c.collapsed.retain(|k| k != key);
+            }
+        });
+        self.side.queue_draw();
+    }
+
+    /// Keys while the sidebar has focus. Returns false for keys it leaves to the window.
+    fn side_key(self: &Rc<Self>, name: &str, ctrl: bool, shift: bool) -> bool {
+        let enter = matches!(name, "Return" | "KP_Enter");
+        if ctrl && !enter {
+            return false;
+        }
+        let rows = self.side_rows();
+        if rows.is_empty() {
+            return false;
+        }
+        let cur = self.side.st.borrow().cursor.clone();
+        let i = cur.as_ref().and_then(|c| rows.iter().position(|(h, _)| h == c));
+        let last = rows.len() - 1;
+        let page = ((self.side.da.allocated_height() as f64 / 34.0) as usize).saturating_sub(1).max(1);
+        let to = match (name, i) {
+            ("Down" | "KP_Down" | "Up" | "KP_Up", None) => Some(0),
+            ("Down" | "KP_Down", Some(i)) => Some((i + 1).min(last)),
+            ("Up" | "KP_Up", Some(i)) => Some(i.saturating_sub(1)),
+            ("Page_Down", i) => Some(i.map_or(0, |i| (i + page).min(last))),
+            ("Page_Up", i) => Some(i.map_or(0, |i| i.saturating_sub(page))),
+            ("Home", _) => Some(0),
+            ("End", _) => Some(last),
+            _ => None,
+        };
+        let go = |j: usize| {
+            self.side.st.borrow_mut().cursor = Some(rows[j].0.clone());
+            self.side_show_cursor();
+        };
+        if let Some(j) = to {
+            go(j);
+            return true;
+        }
+        if matches!(name, "Escape" | "Tab" | "ISO_Left_Tab") {
+            self.side_leave();
+            return true;
+        }
+        let Some(i) = i else {
+            // Cursor lost (its row went away, e.g. a drive was unmounted): any other key just re-places it.
+            go(0);
+            return true;
+        };
+        let hit = rows[i].0.clone();
+        let place = match &hit {
+            Hit::Place(p) | Hit::Bookmark(p) | Hit::Device(p) | Hit::Net(p) => Some(p.clone()),
+            _ => None,
+        };
+        // Device, network and cloud rows sit under a section header; Left climbs to it.
+        let header = || rows[..i].iter().rposition(|(h, _)| matches!(h, Hit::Section(_)));
+        match (name, &hit) {
+            ("Return" | "KP_Enter" | "Right" | "KP_Right" | "space", Hit::Section(k)) => {
+                let open = !cfg_get(|c| c.collapsed.iter().any(|x| x == k));
+                if name.contains("Right") && open {
+                    if i < last {
+                        go(i + 1);
+                    }
+                } else {
+                    self.side_toggle_section(k, if name.contains("Right") { Some(true) } else { None });
+                }
+            }
+            ("Left" | "KP_Left", Hit::Section(k)) => self.side_toggle_section(k, Some(false)),
+            ("Left" | "KP_Left", Hit::Device(_) | Hit::Net(_) | Hit::Cloud(_)) => {
+                if let Some(j) = header() {
+                    go(j);
+                }
+            }
+            ("Left" | "KP_Left", _) => {}
+            ("Return" | "KP_Enter", _) if (ctrl || shift) && place.is_some() => {
+                self.open_tab(place.as_deref(), false, None);
+            }
+            ("Return" | "KP_Enter" | "Right" | "KP_Right" | "space", _) => {
+                // Enter opens and moves on to the files; Right / Space open but stay in the sidebar.
+                let stay = !enter;
+                match &hit {
+                    Hit::Recent => self.open_recent(),
+                    Hit::Cloud(n) => {
+                        let c = self.st().cloud.iter().find(|c| c.name == *n).cloned();
+                        if let Some(c) = c {
+                            self.open_cloud(&c);
+                        }
+                        return true;
+                    }
+                    _ => match &place {
+                        Some(p) => self.navigate(p, true, None),
+                        None => return true,
+                    },
+                }
+                if !stay {
+                    self.side_leave();
+                }
+            }
+            ("Delete" | "KP_Delete", Hit::Bookmark(p)) => {
+                let p = p.clone();
+                self.remove_bookmark(&p);
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn preview_press(self: &Rc<Self>, ev: &gdk::EventButton) -> glib::Propagation {
@@ -864,6 +1055,19 @@ impl Win {
                 return true;
             }
             return false;
+        }
+        if ctrl && !shift && !alt && low == "b" {
+            if self.side.da.has_focus() {
+                self.side_leave();
+            } else {
+                self.side.da.grab_focus();
+            }
+            return true;
+        }
+        if self.side.da.has_focus() && ((!alt && self.side_key(&name, ctrl, shift)) || !(ctrl || alt)) {
+            // Unmodified keys the sidebar doesn't use are swallowed, so Delete or typing can't
+            // act on a file selection the user can't see; Ctrl/Alt shortcuts still go through.
+            return true;
         }
         let (n, cols, page, cursor) = {
             let s = self.st();

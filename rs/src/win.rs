@@ -437,6 +437,10 @@ pub struct PaneSt {
     pub hit_box: Option<Rect>,
     pub mx: f64,
     pub my: f64,
+    /// Keyboard cursor (sidebar only): the row it sits on, kept by identity so it survives repaints.
+    pub cursor: Option<Hit>,
+    /// The scroll offset `hits` were laid out at (hit rects are in view coordinates).
+    pub hits_scroll: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -833,6 +837,7 @@ impl Win {
         let header = mk_pane(PaneKind::Header);
         header.da.set_size_request(-1, HEAD_H as i32);
         let side = mk_pane(PaneKind::Side);
+        side.da.set_can_focus(true);
         let preview = mk_pane(PaneKind::Preview);
         let status = mk_pane(PaneKind::Status);
         status.da.set_size_request(-1, STATUS_H as i32);
