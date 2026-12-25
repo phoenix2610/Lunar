@@ -3419,8 +3419,8 @@ fn load_preview(r: &PvReq) -> PvLoad {
                 };
                 PvData::Text { lines, truncated: r.size > raw.len() as u64, mode }
             } else {
-                match media::fd_thumb(&r.path, r.mtime, &["x-large", "large", "normal"]).and_then(|t| media::load_picture(&t, PV_PX)) {
-                    Some((d, _)) => PvData::Thumb(d),
+                match media::fd_thumb(&r.path, r.mtime, &["x-large", "large", "normal"], PV_PX) {
+                    Some(d) => PvData::Thumb(d),
                     None => PvData::Binary { want_thumb: matches!(r.kind, Kind::Pdf | Kind::Office | Kind::Video | Kind::Font | Kind::Img) },
                 }
             }
