@@ -100,6 +100,64 @@ pub fn quote_path(p: &Path) -> String {
     quote(&p.to_string_lossy())
 }
 
+/// Build an argv-style desktop Exec command for the embedded shell. Field codes
+/// are expanded before shell quoting, and substituted values are never scanned
+/// again. Return None when GIO should handle the launch instead (for example
+/// %f with several files, unsupported field codes or non-text PTY input).
+pub fn terminal_command(cmd: &std::ffi::OsStr, paths: &[PathBuf]) -> Option<String> {
+    let args = glib::shell_parse_argv(cmd).ok()?;
+    let mut expanded = Vec::new();
+    let mut has_files = false;
+    for (i, arg) in args.iter().enumerate() {
+        let arg = arg.to_str()?;
+        match arg {
+            "%f" | "%F" | "%u" | "%U" if i > 0 => {
+                if has_files || (matches!(arg, "%f" | "%u") && paths.len() > 1) {
+                    return None;
+                }
+                has_files = true;
+                for p in paths {
+                    expanded.push(if matches!(arg, "%u" | "%U") {
+                        model::uri(p)
+                    } else {
+                        p.to_str()?.to_string()
+                    });
+                }
+            }
+            // Deprecated field codes must be removed rather than passed on.
+            "%d" | "%D" | "%n" | "%N" | "%v" | "%m" if i > 0 => {}
+            _ => {
+                // Only %% is defined inside a literal argument. Let GIO deal
+                // with other field codes (icon, desktop filename, display name,
+                // and unusual or invalid Exec templates).
+                let mut literal = String::new();
+                let mut chars = arg.chars();
+                while let Some(c) = chars.next() {
+                    if c == '%' && chars.next() != Some('%') {
+                        return None;
+                    }
+                    literal.push(c);
+                }
+                expanded.push(literal);
+            }
+        }
+    }
+    if expanded.first().is_none_or(String::is_empty) {
+        return None;
+    }
+    if !has_files {
+        // Keep Lunar's existing behavior for editors without a file field.
+        for p in paths {
+            expanded.push(p.to_str()?.to_string());
+        }
+    }
+    // Control characters can become line-editor actions when fed into a PTY.
+    if expanded.iter().any(|a| a.chars().any(char::is_control)) {
+        return None;
+    }
+    Some(expanded.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" "))
+}
+
 pub fn spawn(argv: &[String], cwd: Option<&Path>) -> std::io::Result<()> {
     let (exe, rest) = argv.split_first().ok_or_else(|| std::io::Error::other("nothing to run"))?;
     let mut c = Command::new(exe);
@@ -585,5 +643,79 @@ pub fn start_for(arg: &str) -> (PathBuf, Option<String>) {
         (parent(&p), Some(file_name(&p)))
     } else {
         (model::home(), None)
+    }
+}
+
+#[cfg(test)]
+mod terminal_command_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn argv(cmd: &str, paths: &[PathBuf]) -> Option<Vec<String>> {
+        let line = terminal_command(OsStr::new(cmd), paths)?;
+        Some(glib::shell_parse_argv(OsStr::new(&line)).ok()?.into_iter()
+            .map(|a| a.into_string().unwrap()).collect())
+    }
+
+    #[test]
+    fn terminal_file_expansion_preserves_percent_and_quotes() {
+        let paths = vec![PathBuf::from("/tmp/100%full %F 'quoted'.txt"), PathBuf::from("/tmp/$(echo wrong); *.txt")];
+        assert_eq!(
+            argv("nvim -- %F", &paths).unwrap(),
+            vec!["nvim", "--", paths[0].to_str().unwrap(), paths[1].to_str().unwrap()]
+        );
+
+        // Exercise a real shell, as the embedded terminal would, and check
+        // that filenames are literal arguments rather than shell expressions.
+        let line = terminal_command(OsStr::new("printf '%%s\\n' %F"), &paths).unwrap();
+        let output = Command::new("/bin/sh").args(["-c", &line]).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{}\n{}\n", paths[0].display(), paths[1].display())
+        );
+    }
+
+    #[test]
+    fn terminal_uri_and_literal_percent_expansion() {
+        let path = PathBuf::from("/tmp/space %test.txt");
+        assert_eq!(
+            argv("viewer \"literal %%f\" \"$HOME\" %u", &[path]).unwrap(),
+            vec!["viewer", "literal %f", "$HOME", "file:///tmp/space%20%25test.txt"]
+        );
+    }
+
+    #[test]
+    fn terminal_fallback_preserves_native_launch_semantics() {
+        let paths = vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")];
+        assert!(argv("nvim %f", &paths).is_none());
+        assert!(argv("nvim %f %F", &paths).is_none());
+        assert!(argv("nvim %i %F", &paths).is_none());
+        assert!(argv("nvim --file=%F", &paths).is_none());
+        assert!(argv("nvim %F", &[PathBuf::from("/tmp/a\nb")]).is_none());
+        let invalid_utf8 = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()));
+        assert!(argv("nvim %F", &[invalid_utf8]).is_none());
+        assert_eq!(
+            argv("nvim", &paths).unwrap(),
+            vec!["nvim", "/tmp/a", "/tmp/b"]
+        );
+    }
+
+    #[test]
+    fn terminal_exec_from_desktop_entry_uses_file_arguments() {
+        let key = glib::KeyFile::new();
+        key.set_string("Desktop Entry", "Name", "Test terminal editor");
+        key.set_string("Desktop Entry", "Type", "Application");
+        key.set_string("Desktop Entry", "Exec", "/bin/sh %F");
+        key.set_boolean("Desktop Entry", "Terminal", true);
+        let app = gio::DesktopAppInfo::from_keyfile(&key).unwrap();
+        let path = PathBuf::from("/tmp/%U %c.sh");
+        assert!(app_meta(app.upcast_ref()).1);
+        let command = app.commandline().unwrap();
+        assert_eq!(
+            argv(command.to_str().unwrap(), &[path]).unwrap(),
+            vec!["/bin/sh", "/tmp/%U %c.sh"]
+        );
     }
 }

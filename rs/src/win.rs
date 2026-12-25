@@ -2160,20 +2160,14 @@ impl Win {
 
     pub fn launch(&self, app: &gio::AppInfo, paths: &[PathBuf]) {
         let (_cats, term) = sys::app_meta(app);
-        if term && self.term.available() && self.term.shell_idle() {
-            let cmd = app.commandline().map(|c| c.display().to_string()).unwrap_or_else(|| app.executable().display().to_string());
-            let q = paths.iter().map(|p| sys::quote_path(p)).collect::<Vec<_>>().join(" ");
-            let rx = regex::Regex::new(r"%[fFuU]").unwrap();
-            let mut line = rx.replace_all(&cmd, regex::NoExpand(&q)).into_owned();
-            line = regex::Regex::new(r"%[a-zA-Z]").unwrap().replace_all(&line, "").into_owned();
-            if line == cmd {
-                line = format!("{line} {q}");
+        if term && self.term.available() && self.term.shell_idle() && self.term.supports_shell_commands() {
+            if let Some(line) = app.commandline().and_then(|cmd| sys::terminal_command(cmd.as_os_str(), paths)) {
+                self.term.send(&format!("\x15{line}\n"));
+                self.show_term(true);
+                self.term.grab_focus();
+                self.say(&format!("{} → terminal", app.display_name()), ACC);
+                return;
             }
-            self.term.send(&format!("\x15{}\n", line.trim()));
-            self.show_term(true);
-            self.term.grab_focus();
-            self.say(&format!("{} → terminal", app.display_name()), ACC);
-            return;
         }
         let ctx = gdk::Display::default().and_then(|d| d.app_launch_context());
         let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
