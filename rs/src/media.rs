@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 use crate::draw::Pic;
+use crate::media_process;
 use crate::model::{self, Kind};
 
 pub const SCRUB_N: usize = 10;
@@ -21,6 +22,8 @@ const PIC_PX: i32 = 320;
 const THUMB_BUDGET: usize = 24 << 20;
 const THUMB_MARKS: usize = 6000;
 const SCRUB_KEEP: usize = 3;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const PROBE_OUTPUT_LIMIT: usize = 2 << 20;
 
 fn cache_dir() -> PathBuf {
     glib::user_cache_dir().join("lunar")
@@ -214,19 +217,7 @@ pub fn decoded_pic(d: Decoded) -> Option<Rc<Pic>> {
 pub type DecodedPic = Decoded;
 
 fn run_quiet(cmd: &mut Command, secs: u64) -> bool {
-    let Ok(mut ch) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
-    let t0 = std::time::Instant::now();
-    loop {
-        match ch.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) if t0.elapsed() < Duration::from_secs(secs) => std::thread::sleep(Duration::from_millis(40)),
-            _ => {
-                let _ = ch.kill();
-                let _ = ch.wait();
-                return false;
-            }
-        }
-    }
+    media_process::quiet(cmd, Duration::from_secs(secs))
 }
 
 pub fn fd_thumb(path: &Path, mtime: i64, flavors: &[&str]) -> Option<PathBuf> {
@@ -416,15 +407,23 @@ fn meta_file() -> PathBuf {
     cache_dir().join("media.json")
 }
 
+fn meta_is_error(v: &serde_json::Value) -> bool {
+    v.get("error").and_then(|x| x.as_bool()) == Some(true)
+}
+
 fn meta_map<R>(f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> R) -> R {
     META.with(|m| {
         let mut m = m.borrow_mut();
         let map = m.get_or_insert_with(|| {
-            std::fs::read_to_string(meta_file())
+            let mut map = std::fs::read_to_string(meta_file())
                 .ok()
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // A failed probe may have been a timeout or a temporarily unavailable
+            // file. Retry it on the next launch instead of persisting failure.
+            map.retain(|_, v| !meta_is_error(v));
+            map
         });
         f(map)
     })
@@ -455,14 +454,15 @@ fn fps_of(s: Option<&str>) -> Option<f64> {
 }
 
 fn probe(ffprobe: &Path, path: &Path) -> Meta {
-    let out = Command::new(ffprobe)
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let out = media_process::capture(
+        Command::new(ffprobe)
+            .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+            .arg(path),
+        PROBE_TIMEOUT,
+        PROBE_OUTPUT_LIMIT,
+    );
     let Ok(out) = out else { return Meta { error: true, ..Default::default() } };
-    let Ok(d) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return Meta { error: true, ..Default::default() } };
+    let Ok(d) = serde_json::from_slice::<serde_json::Value>(&out) else { return Meta { error: true, ..Default::default() } };
     let num = |v: Option<&serde_json::Value>| v.and_then(|x| x.as_str()).and_then(|s| s.parse::<f64>().ok());
     let fmt = d.get("format");
     let mut m = Meta {
@@ -515,15 +515,19 @@ fn meta_done(k: String, m: Meta) {
     notify();
 }
 
+fn persistent_meta(map: &serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+    let valid = || map.iter().filter(|(_, v)| !meta_is_error(v));
+    let skip = valid().count().saturating_sub(4000);
+    valid().skip(skip).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
 fn meta_save() {
     META_SAVE.with(|s| s.set(false));
     if !META_DIRTY.with(|d| d.replace(false)) {
         return;
     }
     let text = meta_map(|map| {
-        let skip = map.len().saturating_sub(4000);
-        let keep: serde_json::Map<String, serde_json::Value> = map.iter().skip(skip).map(|(k, v)| (k.clone(), v.clone())).collect();
-        serde_json::to_string(&serde_json::Value::Object(keep)).unwrap_or_default()
+        serde_json::to_string(&serde_json::Value::Object(persistent_meta(map))).unwrap_or_default()
     });
     let _ = std::fs::create_dir_all(cache_dir());
     let tmp = meta_file().with_extension("json.tmp");
@@ -552,10 +556,12 @@ pub fn frames(path: &Path, mtime: i64, duration: Option<f64>) -> Option<Frames> 
                     let f = dir.join(format!("{i:02}.jpg"));
                     if !f.exists() {
                         let t = dur * (i as f64 + 0.5) / SCRUB_N as f64;
-                        run_quiet(
+                        if !run_quiet(
                             Command::new(&ffmpeg).args(["-v", "error", "-ss", &format!("{t:.2}"), "-i"]).arg(&p).args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "-y"]).arg(&f),
                             15,
-                        );
+                        ) {
+                            let _ = std::fs::remove_file(&f);
+                        }
                     }
                     out.push(load_scaled(&f, PIC_PX).as_ref().map(decode));
                 }
@@ -620,4 +626,95 @@ pub fn codec(name: Option<&str>) -> String {
         _ => return n.to_uppercase(),
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "lunar-media-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_probes_are_not_saved_to_disk() {
+        let mut map = serde_json::Map::new();
+        for i in 0..4002 {
+            map.insert(i.to_string(), Meta { duration: Some(i as f64), ..Default::default() }.to_json());
+        }
+        map.insert("timed-out".into(), Meta { error: true, ..Default::default() }.to_json());
+        let saved = persistent_meta(&map);
+        assert_eq!(saved.len(), 4000);
+        assert!(!saved.contains_key("0"));
+        assert!(!saved.contains_key("1"));
+        assert!(saved.contains_key("2"));
+        assert!(saved.contains_key("4001"));
+        assert!(!saved.contains_key("timed-out"));
+        assert!(meta_is_error(&map["timed-out"]));
+    }
+
+    #[test]
+    fn quiet_rejects_nonzero_exit() {
+        assert!(!run_quiet(&mut Command::new("false"), 2));
+    }
+
+    #[test]
+    fn probe_rejects_valid_json_from_failed_child() {
+        let tmp = TestDir::new();
+        let tool = tmp.0.join("fake-ffprobe");
+        fs::write(&tool, "#!/bin/sh\nprintf '%s' '{\"format\":{\"duration\":\"2.5\"}}'\nexit 1\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let m = probe(&tool, &tmp.0.join("media.wav"));
+        assert!(m.error);
+        assert!(m.duration.is_none());
+    }
+
+    #[test]
+    fn probe_reads_a_real_wav() {
+        let Some(tool) = model::which("ffprobe") else {
+            eprintln!("ffprobe is unavailable; skipping real probe");
+            return;
+        };
+        let tmp = TestDir::new();
+        let path = tmp.0.join("sample.wav");
+        // PCM, mono, 8 kHz, 16-bit, exactly one second of silence.
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&16036u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.resize(16044, 0);
+        fs::write(&path, wav).unwrap();
+        let m = probe(&tool, &path);
+        assert!(!m.error, "{m:?}");
+        assert_eq!(m.duration, Some(1.0));
+        assert_eq!(m.acodec.as_deref(), Some("pcm_s16le"));
+        assert_eq!(m.rate, Some(8000));
+        assert_eq!(m.channels, Some(1));
+    }
 }

@@ -137,6 +137,8 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
   and terminal editors (nvim) open inside lunar's terminal.
 - Thumbnails come from the shared freedesktop cache (tumbler, if you have it). Video stills and scrub
   frames come from `ffmpegthumbnailer` / `ffmpeg`, and are cached in `~/.cache/lunar/`.
+  Media metadata probes have a 15-second timeout and a 2 MiB output limit. Failed probes
+  are retried on the next launch instead of being cached permanently.
 
 ### Custom actions and Send To
 
