@@ -129,9 +129,15 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
   and clash detection; swaps like `a↔b` work.
 - **Properties** (Alt+Enter): type, size (folders counted in the background), times, link target,
   owner, editable permissions, and the default app for the file type.
-- **Right-click**: Open With (+ *Other Application…*), your custom actions, Send To, Cut / Copy /
-  Copy Path / Paste, Trash, Delete, Rename, Open in New Tab / Window, Pin to Sidebar, Properties.
+- **Right-click**: Open With (+ *Other Application…*), Extract Here / Extract to a folder for archives,
+  your custom actions, Send To, Cut / Copy / Copy Path / Paste, Trash, Delete, Rename, Open in New
+  Tab / Window, Pin to Sidebar, Properties.
   Right-clicking empty space adds View, Sort By and Create Folder / Document (from `~/Templates` too).
+- **Archives**: double-clicking a zip, tar, 7z, rar, deb, rpm, iso, jar or wheel extracts it into a
+  folder beside the archive; right-click also offers *Extract Here* and *Extract to “name/”*. This
+  uses `unzip`, `bsdtar` / `tar`, or `7z` (whichever is installed). Progress is shown in the status
+  bar; Cancel stops the extractor and removes a destination folder it created. Encrypted archives
+  aren't supported yet.
 - **Clipboard** uses `x-special/gnome-copied-files`, so copy/paste works with Nautilus, Nemo, Thunar.
 - **Opening files** never picks a web browser for a non-web file; lunar prefers real viewers/editors,
   and terminal editors (nvim) open inside lunar's terminal.

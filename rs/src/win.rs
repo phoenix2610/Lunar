@@ -10,8 +10,10 @@ use gtk::gdk;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::gio;
 use gtk::glib;
+use gtk::pango;
 use gtk::prelude::*;
 
+use crate::archive;
 use crate::dialogs;
 use crate::draw::{self, Hl, Pic};
 use crate::fileops::{self as fo, Job, JobKind, State};
@@ -547,6 +549,8 @@ pub fn menu_item_ic(label: &str, icon: Ic, accel: Option<&str>, sensitive: bool,
     }
     let lab = gtk::Label::new(Some(label));
     lab.set_xalign(0.0);
+    lab.set_ellipsize(pango::EllipsizeMode::Middle);
+    lab.set_max_width_chars(30);
     bx.pack_start(&lab, true, true, 0);
     if let Some(a) = accel {
         let al = gtk::Label::new(Some(a));
@@ -2141,6 +2145,11 @@ impl Win {
             self.navigate(&entries[0].path.clone(), true, None);
             return;
         }
+        if entries.iter().all(|e| !e.is_dir && archive::is_archive(&e.path)) {
+            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            self.extract_archives(&paths, false);
+            return;
+        }
         let mut groups: Vec<(gio::AppInfo, Vec<PathBuf>)> = vec![];
         for e in entries.iter().filter(|e| !e.is_dir) {
             let apps = sys::ranked_apps(&model::mime_of(&e.path, false));
@@ -2441,6 +2450,27 @@ impl Win {
         job
     }
 
+    pub fn extract_archives(self: &Rc<Self>, paths: &[PathBuf], here: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut taken = HashSet::new();
+        for archive in paths {
+            let dest = if here {
+                parent(archive)
+            } else {
+                archive::unique_folder(archive, &mut taken)
+            };
+            self.run_job(JobKind::Extract, vec![archive.clone()], Some(dest));
+        }
+        let what = if paths.len() == 1 {
+            format!("“{}”", file_name(&paths[0]))
+        } else {
+            plural(paths.len(), "archive")
+        };
+        self.say(&format!("extracting {what}…"), ACC);
+    }
+
     pub fn job_done(self: &Rc<Self>, job: &Arc<Job>) {
         let p = job.p.lock().unwrap();
         let n = job.sources.len();
@@ -2457,6 +2487,7 @@ impl Win {
                 JobKind::Link => "linked",
                 JobKind::Trash => "moved to Trash",
                 JobKind::Delete => "deleted",
+                JobKind::Extract => "extracted",
             };
             (format!("{verb} {what}") + &job.dest.as_ref().map(|d| format!(" → {}", pretty(d))).unwrap_or_default(), ACC)
         };
@@ -2933,6 +2964,18 @@ impl Win {
             let f = if files.is_empty() { paths.clone() } else { files };
             sub.append(&menu_item("Other Application…", None, None, true, self.cb(move |w| w.choose_app(&f))));
             m.append(&sub_item("Open With", &sub));
+        }
+        if !t.is_empty() && t.iter().all(|e| !e.is_dir && archive::is_archive(&e.path)) {
+            let p = paths.clone();
+            m.append(&menu_item("Extract Here", Some("package-x-generic"), None, true, self.cb(move |w| w.extract_archives(&p, true))));
+            let p = paths.clone();
+            let label = if t.len() == 1 {
+                let mut taken = HashSet::new();
+                format!("Extract to “{}/”", file_name(&archive::unique_folder(&one.path, &mut taken)))
+            } else {
+                "Extract Each to a Folder".into()
+            };
+            m.append(&menu_item(&label, Some("folder-download"), None, true, self.cb(move |w| w.extract_archives(&p, false))));
         }
         if virt {
             let (p, n) = (parent(&one.path), one.name.clone());

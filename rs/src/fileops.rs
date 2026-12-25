@@ -29,6 +29,7 @@ pub enum JobKind {
     Link,
     Trash,
     Delete,
+    Extract,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,7 +41,7 @@ pub enum State {
 }
 
 pub fn split_ext(name: &str) -> (String, String) {
-    if let Some(i) = name.find(".tar.") {
+    if let Some(i) = name.to_ascii_lowercase().find(".tar.") {
         let ext = &name[i..];
         if i > 0 && ext[5..].chars().all(|c| c.is_ascii_alphanumeric()) && ext.len() > 5 {
             return (name[..i].to_string(), ext.to_string());
@@ -190,6 +191,7 @@ pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)
 pub struct Prog {
     pub total: u64,
     pub done: u64,
+    pub pct: Option<f64>,
     pub items: usize,
     pub items_done: usize,
     pub current: String,
@@ -212,15 +214,27 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn ratio(&self) -> f64 {
+    pub fn progress(&self) -> (f64, bool) {
         let p = self.p.lock().unwrap();
         let denom = if self.kind == JobKind::Delete { p.items } else { self.sources.len() };
         let by_items = (p.items_done as f64 / denom.max(1) as f64).min(1.0);
         if matches!(self.kind, JobKind::Trash | JobKind::Delete | JobKind::Link) {
-            return by_items;
+            return (by_items, true);
+        }
+        if self.kind == JobKind::Extract {
+            if let Some(pct) = p.pct {
+                return (pct.clamp(0.0, 1.0), true);
+            }
+            if p.total > 0 {
+                return (((p.done as f64) / (p.total as f64)).clamp(0.0, 1.0), true);
+            }
+            // The extractor can't report a total (e.g. a compressed tarball): pulse the bar.
+            let x = (self.started.elapsed().as_secs_f64() * 0.45).fract();
+            let pulse = if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 };
+            return (pulse, false);
         }
         let by_bytes = if p.total > 0 { (p.done as f64 / p.total as f64).min(1.0) } else { 0.0 };
-        by_bytes.max(by_items)
+        (by_bytes.max(by_items), true)
     }
     pub fn speed(&self) -> f64 {
         let dt = self.started.elapsed().as_secs_f64();
@@ -235,6 +249,7 @@ impl Job {
             JobKind::Link => "Linking",
             JobKind::Trash => "Trashing",
             JobKind::Delete => "Deleting",
+            JobKind::Extract => "Extracting",
         };
         format!("{verb} {what}")
     }
@@ -395,6 +410,7 @@ fn work(job: Arc<Job>) {
             JobKind::Link => do_link(&job),
             JobKind::Trash => do_trash(&job),
             JobKind::Delete => do_delete(&job),
+            JobKind::Extract => do_extract(&job),
         }
     })();
     let st = match r {
@@ -639,6 +655,53 @@ fn do_delete(job: &Arc<Job>) -> Result<(), E> {
     Ok(())
 }
 
+fn do_extract(job: &Arc<Job>) -> Result<(), E> {
+    let dest = job.dest.clone().ok_or_else(|| E::Msg("No destination folder".into()))?;
+    for src in job.sources.clone() {
+        job.check()?;
+        let dest_existed = dest.exists();
+        job.p.lock().unwrap().current = file_name(&src);
+        tick(job);
+        let r = crate::archive::extract_with(&src, &dest, &job.cancel, |p| {
+            {
+                let mut prog = job.p.lock().unwrap();
+                if let Some(v) = p.pct {
+                    prog.pct = Some(v);
+                }
+                if let Some(v) = p.done {
+                    prog.done = v;
+                }
+                if let Some(v) = p.total {
+                    prog.total = v;
+                }
+            }
+            tick(job);
+        });
+        match r {
+            Ok(()) => {
+                let mut p = job.p.lock().unwrap();
+                p.items_done += 1;
+                p.results.push(dest.clone());
+            }
+            Err(crate::archive::ExtractError::Cancelled) => {
+                if !dest_existed {
+                    let _ = fs::remove_dir_all(&dest);
+                }
+                return Err(E::Cancelled);
+            }
+            Err(crate::archive::ExtractError::Message(m)) => {
+                if !dest_existed {
+                    let _ = fs::remove_dir_all(&dest);
+                }
+                let mut p = job.p.lock().unwrap();
+                p.items_done += 1;
+                p.errors.push(format!("{}: {m}", file_name(&src)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn rm_tree(job: &Arc<Job>, path: &Path, count: bool) -> Result<(), E> {
     job.check()?;
     let st = fs::symlink_metadata(path)?;
@@ -743,6 +806,7 @@ mod tests {
         let s = |n: &str| split_ext(n);
         assert_eq!(s("a.txt"), ("a".into(), ".txt".into()));
         assert_eq!(s("a.tar.gz"), ("a".into(), ".tar.gz".into()));
+        assert_eq!(s("A.TAR.GZ"), ("A".into(), ".TAR.GZ".into()));
         assert_eq!(s(".bashrc"), (".bashrc".into(), "".into()));
         assert_eq!(s("noext"), ("noext".into(), "".into()));
     }
@@ -814,7 +878,7 @@ mod tests {
         assert!(t.p("src/a.txt").exists());
         assert_eq!(j.p.lock().unwrap().results, vec![t.p("dst/src")]);
         assert_eq!(j.p.lock().unwrap().total, 3);
-        assert_eq!(j.ratio(), 1.0);
+        assert_eq!(j.progress().0, 1.0);
     }
 
     #[test]
@@ -966,7 +1030,7 @@ mod tests {
         let j = run(JobKind::Delete, vec![t.p("d")], None);
         assert_eq!(j.state(), State::Done, "{:?}", errors(&j));
         assert!(!t.p("d").exists());
-        assert_eq!(j.ratio(), 1.0);
+        assert_eq!(j.progress().0, 1.0);
     }
 
     #[test]
@@ -1013,5 +1077,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extracts_an_archive_job() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::model::which("zip").is_none() || !["unzip", "bsdtar", "7z", "7zz"].iter().any(|p| crate::model::which(p).is_some()) {
+            return;
+        }
+        let t = Tmp::new();
+        t.write("in/hello.txt", "hi");
+        let zip = t.p("hello.zip");
+        let ok = std::process::Command::new("zip")
+            .arg("-q")
+            .arg(&zip)
+            .arg("hello.txt")
+            .current_dir(t.p("in"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "zip command failed");
+        answer(Choice::Cancel, false);
+        let out = t.p("out");
+        let j = run(JobKind::Extract, vec![zip], Some(out.clone()));
+        assert_eq!(j.state(), State::Done, "{:?}", errors(&j));
+        assert_eq!(t.read("out/hello.txt"), "hi");
+        assert_eq!(j.p.lock().unwrap().results, vec![out]);
+    }
+
+    #[test]
+    fn extract_progress_can_be_known_or_pulse() {
+        let job = Arc::new(Job {
+            id: 0,
+            win: 0,
+            kind: JobKind::Extract,
+            sources: vec![PathBuf::from("archive.zip")],
+            dest: None,
+            cancel: gio::Cancellable::new(),
+            p: Mutex::new(Prog::default()),
+            state: Mutex::new(State::Running),
+            started: Instant::now() - Duration::from_millis(600),
+            last_tick: Mutex::new(Instant::now()),
+        });
+        let (ratio, known) = job.progress();
+        assert!(!known, "no total yet -> pulse");
+        assert!(ratio > 0.0 && ratio <= 1.0, "{ratio}");
+        job.p.lock().unwrap().pct = Some(0.42);
+        assert_eq!(job.progress(), (0.42, true));
+        job.p.lock().unwrap().pct = None;
+        job.p.lock().unwrap().total = 100;
+        job.p.lock().unwrap().done = 25;
+        assert_eq!(job.progress(), (0.25, true));
     }
 }
