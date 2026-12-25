@@ -2,7 +2,9 @@
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -434,11 +436,25 @@ pub fn which(cmd: &str) -> Option<PathBuf> {
     glib::find_program_in_path(cmd)
 }
 
+// fd can return names containing newlines or arbitrary non-NUL bytes. Keep those bytes
+// intact for filesystem operations; only display labels may use lossy UTF-8.
+fn fd_output_paths(output: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
+    output.split(|&b| b == 0).filter(|p| !p.is_empty()).map(|p| {
+        // fd appends a slash to directory paths. Remove it without converting to UTF-8.
+        let end = p.iter().rposition(|&b| b != b'/').map_or(1, |i| i + 1);
+        PathBuf::from(OsStr::from_bytes(&p[..end]))
+    })
+}
+
 pub fn find_files(root: &Path, query: &str, hidden: bool, limit: usize) -> Vec<Entry> {
+    find_files_with_fd(root, query, hidden, limit, which("fd").as_deref())
+}
+
+fn find_files_with_fd(root: &Path, query: &str, hidden: bool, limit: usize, fd: Option<&Path>) -> Vec<Entry> {
     let mut paths: Vec<PathBuf> = Vec::new();
-    if which("fd").is_some() {
-        let mut cmd = Command::new("fd");
-        cmd.args(["--color=never", "--absolute-path", "--fixed-strings", "--ignore-case"])
+    if let Some(fd) = fd {
+        let mut cmd = Command::new(fd);
+        cmd.args(["--color=never", "--absolute-path", "--fixed-strings", "--ignore-case", "--print0"])
             .arg(format!("--max-results={limit}"))
             .args(["--exclude", ".git"]);
         if hidden {
@@ -446,7 +462,7 @@ pub fn find_files(root: &Path, query: &str, hidden: bool, limit: usize) -> Vec<E
         }
         cmd.arg("--").arg(query).arg(root).stdin(Stdio::null()).stderr(Stdio::null());
         if let Ok(o) = cmd.output() {
-            paths = String::from_utf8_lossy(&o.stdout).lines().map(PathBuf::from).collect();
+            paths = fd_output_paths(&o.stdout).collect();
         }
     } else {
         let q = query.to_lowercase();
@@ -474,7 +490,6 @@ pub fn find_files(root: &Path, query: &str, hidden: bool, limit: usize) -> Vec<E
         .into_iter()
         .take(limit)
         .filter_map(|p| {
-            let p = PathBuf::from(p.to_string_lossy().trim_end_matches('/').to_string());
             let rel = parent(&p).strip_prefix(root).map(|r| r.display().to_string()).unwrap_or_default();
             make_entry(&p, None, Some(rel))
         })
@@ -781,4 +796,89 @@ pub fn is_exec_dir(p: &Path) -> bool {
 pub fn is_special_file(m: &fs::Metadata) -> bool {
     let t = m.file_type();
     t.is_fifo() || t.is_socket() || t.is_block_device() || t.is_char_device()
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::ffi::OsStringExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "lunar-search-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn native_name(bytes: &[u8]) -> std::ffi::OsString {
+        std::ffi::OsString::from_vec(bytes.to_vec())
+    }
+
+    #[test]
+    fn fd_output_preserves_raw_filename_bytes() {
+        let input = b"/tmp/needle\nfile\x00/tmp/needle\xff\x00/tmp/needle-dir/\x00/\x00";
+        let paths: Vec<_> = fd_output_paths(input).collect();
+        assert_eq!(paths, vec![
+            PathBuf::from("/tmp/needle\nfile"),
+            PathBuf::from(native_name(b"/tmp/needle\xff")),
+            PathBuf::from("/tmp/needle-dir"),
+            PathBuf::from("/"),
+        ]);
+        assert_eq!(paths[2].as_os_str().as_bytes(), b"/tmp/needle-dir");
+    }
+
+    fn assert_exact_search_paths(fd: Option<&Path>) {
+        let t = TestDir::new();
+        let invalid = t.0.join(native_name(b"needle-\xff"));
+        // This valid UTF-8 name has the same lossy display text as the invalid name,
+        // but is a different file. Search must not produce the valid path twice.
+        let replacement = t.0.join("needle-\u{fffd}");
+        let newline = t.0.join("needle\nline");
+        let prefix = t.0.join("needle");
+        let carriage_return = t.0.join("needle\r");
+        let folder = t.0.join("needle-dir");
+        for p in [&invalid, &replacement, &newline, &prefix, &carriage_return] {
+            fs::write(p, b"sentinel").unwrap();
+        }
+        fs::create_dir(&folder).unwrap();
+
+        let entries = find_files_with_fd(&t.0, "needle", false, 100, fd);
+        let actual: HashSet<_> = entries.iter().map(|e| e.path.clone()).collect();
+        let expected = HashSet::from([invalid, replacement, newline, prefix, carriage_return, folder]);
+        assert_eq!(entries.len(), expected.len(), "missing or duplicated search entries");
+        assert_eq!(actual, expected);
+        assert!(entries.iter().all(|entry| {
+            entry.is_dir || fs::read(&entry.path).unwrap() == b"sentinel"
+        }));
+    }
+
+    #[test]
+    fn fallback_search_keeps_native_file_identity() {
+        assert_exact_search_paths(None);
+    }
+
+    #[test]
+    fn fd_search_keeps_native_file_identity() {
+        // Debian calls the executable fdfind. Test it too when available.
+        let fd = which("fd").or_else(|| which("fdfind"));
+        if let Some(fd) = fd {
+            assert_exact_search_paths(Some(&fd));
+        }
+    }
 }
