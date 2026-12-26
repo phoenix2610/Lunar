@@ -100,6 +100,55 @@ pub fn io_msg(e: &std::io::Error) -> String {
     crate::model::capitalize(&s)
 }
 
+/// True when both paths name the very same inode (a case-only rename on a case-insensitive filesystem).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// rename(2) that never replaces an existing `dst` (renameat2 RENAME_NOREPLACE, checked atomically by the kernel).
+/// Filesystems without RENAME_NOREPLACE fall back to check-then-rename.
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (s, d) = (c(src)?, c(dst)?);
+    let r = unsafe { libc::renameat2(libc::AT_FDCWD, s.as_ptr(), libc::AT_FDCWD, d.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
+            if exists(dst) {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            fs::rename(src, dst)
+        }
+        _ => Err(e),
+    }
+}
+
+/// Move `src` to `dst` without ever clobbering a different file. A `dst` that already is `src`
+/// (only the letter case differs, on a case-insensitive filesystem) is renamed in place.
+fn move_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if exists(dst) && same_file(src, dst) {
+        fs::rename(src, dst)
+    } else {
+        rename_noreplace(src, dst)
+    }
+}
+
+fn clash_msg(e: &std::io::Error, name: &str) -> String {
+    if e.raw_os_error() == Some(libc::EEXIST) || e.raw_os_error() == Some(libc::ENOTEMPTY) {
+        format!("“{name}” already exists")
+    } else {
+        io_msg(e)
+    }
+}
+
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if let Some(b) = name_problem(new_name) {
         return Err(b);
@@ -108,10 +157,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst == path {
         return Ok(dst);
     }
-    if exists(&dst) && dst.to_string_lossy().to_lowercase() != path.to_string_lossy().to_lowercase() {
-        return Err(format!("“{new_name}” already exists"));
-    }
-    fs::rename(path, &dst).map_err(|e| io_msg(&e))?;
+    move_safe(path, &dst).map_err(|e| clash_msg(&e, new_name))?;
     Ok(dst)
 }
 
@@ -143,6 +189,26 @@ pub fn create_file(parent_: &Path, name: &str, template: Option<&Path>) -> Resul
     Ok(p)
 }
 
+/// A fresh, unguessable hidden name in `dir` for staging a rename (never an existing entry: callers
+/// move onto it with rename_noreplace, and retry on the rare collision).
+fn stage_name(dir: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    dir.join(format!(".lunar-rename-{:016x}", h.finish()))
+}
+
+fn stage_move(old: &Path) -> std::io::Result<PathBuf> {
+    for _ in 0..16 {
+        let tmp = stage_name(&parent(old));
+        match rename_noreplace(old, &tmp) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            r => return r.map(|_| tmp),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+}
+
 pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let plan: Vec<(PathBuf, PathBuf)> =
         pairs.iter().filter(|(o, n)| file_name(o) != *n).map(|(o, n)| (o.clone(), parent(o).join(n))).collect();
@@ -151,40 +217,52 @@ pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)
     if targets.windows(2).any(|w| w[0] == w[1]) {
         return Err("Two files would get the same name".into());
     }
-    let olds: std::collections::HashSet<&PathBuf> = plan.iter().map(|(o, _)| o).collect();
     for (_, new) in &plan {
         if let Some(b) = name_problem(&file_name(new)) {
             return Err(b);
         }
-        if exists(new) && !olds.contains(new) {
+        // A target may only "exist" if it is one of the files being renamed (a swap, or a case-only rename).
+        if exists(new) && !plan.iter().any(|(o, _)| o == new || same_file(o, new)) {
             return Err(format!("“{}” already exists", file_name(new)));
         }
     }
+    // Two phases so swaps (a↔b) work: every file first moves to a private staging name, then to its
+    // new name. No step can replace a file: staging names are fresh and every move is no-replace, so
+    // a file that appears at a target meanwhile stops the rename instead of being overwritten.
     let mut stage: Vec<(PathBuf, PathBuf, PathBuf)> = vec![];
-    let mut done = vec![];
-    let res: Result<(), std::io::Error> = (|| {
-        for (i, (old, new)) in plan.iter().enumerate() {
-            let tmp = parent(old).join(format!(".lunar-rename-{}-{i}", std::process::id()));
-            fs::rename(old, &tmp)?;
-            stage.push((tmp, old.clone(), new.clone()));
-        }
-        for (tmp, old, new) in &stage {
-            fs::rename(tmp, new)?;
-            done.push((old.clone(), new.clone()));
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        for (tmp, old, new) in &stage {
-            for src in [new, tmp] {
-                if exists(src) && !exists(old) {
-                    let _ = fs::rename(src, old);
-                }
+    let mut done: Vec<usize> = vec![];
+    let mut failed: Option<(std::io::Error, String)> = None;
+    for (old, new) in &plan {
+        match stage_move(old) {
+            Ok(tmp) => stage.push((tmp, old.clone(), new.clone())),
+            Err(e) => {
+                failed = Some((e, file_name(old)));
+                break;
             }
         }
-        return Err(io_msg(&e));
     }
-    Ok(done)
+    if failed.is_none() {
+        for (i, (tmp, _, new)) in stage.iter().enumerate() {
+            if let Err(e) = rename_noreplace(tmp, new) {
+                failed = Some((e, file_name(new)));
+                break;
+            }
+            done.push(i);
+        }
+    }
+    let Some((e, name)) = failed else {
+        return Ok(stage.into_iter().map(|(_, old, new)| (old, new)).collect());
+    };
+    // Roll back: finished files go back to their staging names first (so a swap can unwind), then
+    // everything staged returns to its original name.
+    for &i in &done {
+        let (tmp, _, new) = &stage[i];
+        let _ = rename_noreplace(new, tmp);
+    }
+    for (tmp, old, _) in &stage {
+        let _ = rename_noreplace(tmp, old);
+    }
+    Err(clash_msg(&e, &name))
 }
 
 #[derive(Default)]
@@ -831,6 +909,74 @@ mod tests {
         assert!(rename(&t.p("c.txt"), "b.txt").is_err());
         assert!(rename(&t.p("c.txt"), "x/y").is_err());
         assert_eq!(rename(&t.p("c.txt"), "C.txt").unwrap(), t.p("C.txt"));
+    }
+
+    #[test]
+    fn rename_never_overwrites_a_case_variant() {
+        let t = Tmp::new();
+        let a = t.write("readme", "lower");
+        t.write("README", "upper");
+        let r = rename(&a, "README");
+        if same_file(&t.p("readme"), &t.p("README")) {
+            return; // case-insensitive filesystem: they're one file, nothing to protect
+        }
+        assert!(r.is_err());
+        assert_eq!((t.read("readme"), t.read("README")), ("lower".into(), "upper".into()));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_existing() {
+        let t = Tmp::new();
+        let (a, b) = (t.write("a", "A"), t.write("b", "B"));
+        assert_eq!(rename_noreplace(&a, &b).unwrap_err().raw_os_error(), Some(libc::EEXIST));
+        assert_eq!((t.read("a"), t.read("b")), ("A".into(), "B".into()));
+    }
+
+    #[test]
+    fn bulk_rename_leaves_lookalike_temp_files_alone() {
+        let t = Tmp::new();
+        // Names the old staging scheme would have used (and overwritten).
+        for i in 0..3 {
+            t.write(&format!(".lunar-rename-{}-{i}", std::process::id()), "precious");
+        }
+        let (a, b) = (t.write("a", "A"), t.write("b", "B"));
+        bulk_rename(&[(a, "b".into()), (b, "a".into())]).unwrap();
+        assert_eq!((t.read("a"), t.read("b")), ("B".into(), "A".into()));
+        for i in 0..3 {
+            assert_eq!(t.read(&format!(".lunar-rename-{}-{i}", std::process::id())), "precious");
+        }
+        let left: Vec<_> = fs::read_dir(&t.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 5, "no staging files left behind: {left:?}");
+    }
+
+    #[test]
+    fn bulk_rename_rejects_case_variant_clash() {
+        let t = Tmp::new();
+        let a = t.write("readme", "lower");
+        t.write("README", "upper");
+        if same_file(&t.p("readme"), &t.p("README")) {
+            return;
+        }
+        assert!(bulk_rename(&[(a, "README".into())]).is_err());
+        assert_eq!((t.read("readme"), t.read("README")), ("lower".into(), "upper".into()));
+    }
+
+    #[test]
+    fn bulk_rename_rolls_back_when_a_step_fails() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        fs::create_dir(t.p("ro")).unwrap();
+        let c = t.write("ro/c", "C");
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let r = bulk_rename(&[(a, "z".into()), (c, "d".into())]);
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        if fs::metadata(t.p("ro")).map(|m| m.uid() == 0).unwrap_or(false) && r.is_ok() {
+            return; // running as root: permissions don't stop the rename
+        }
+        assert!(r.is_err());
+        assert_eq!((t.read("a"), t.read("ro/c")), ("A".into(), "C".into()));
+        let left: Vec<_> = fs::read_dir(&t.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
     }
 
     #[test]
