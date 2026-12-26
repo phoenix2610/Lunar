@@ -36,12 +36,7 @@ fn round_seg(cr: &Context, x: f64, y0: f64, w: f64, y1: f64, ru: f64, rd: f64) {
 
 impl Win {
     pub fn draw_bg(&self, cr: &Context) {
-        cr.set_operator(gtk::cairo::Operator::Source);
-        setc(cr, GLASS, cfg_get(|c| c.glass));
-        let _ = cr.paint();
-        cr.set_operator(gtk::cairo::Operator::Over);
-        setc(cr, WASH, 0.035);
-        let _ = cr.paint();
+        crate::theme::paint_glass(cr);
     }
 
     pub fn draw_pane(self: &Rc<Self>, pane: &Pane, cr: &Context) {

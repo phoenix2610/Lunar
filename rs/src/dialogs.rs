@@ -56,6 +56,14 @@ impl Dialog {
             d.set_transient_for(Some(p));
         }
         d.style_context().add_class("lunar-dialog");
+        if let Some(vis) = WidgetExt::screen(&d).and_then(|s| s.rgba_visual()) {
+            d.set_visual(Some(&vis));
+        }
+        d.set_app_paintable(true);
+        d.connect_draw(|_, cr| {
+            theme::paint_glass(cr);
+            glib::Propagation::Proceed
+        });
         d.set_default_size(width, -1);
         d.set_resizable(false);
         let body = d.content_area();
@@ -765,6 +773,14 @@ fn parent_of(p: &Path) -> PathBuf {
 pub fn choose_app(parent: Option<&gtk::Window>, path: &Path) -> Option<(gio::AppInfo, bool)> {
     let dlg = gtk::AppChooserDialog::new(parent, gtk::DialogFlags::MODAL, &gio::File::for_path(path));
     dlg.style_context().add_class("lunar-dialog");
+    if let Some(vis) = WidgetExt::screen(&dlg).and_then(|s| s.rgba_visual()) {
+        dlg.set_visual(Some(&vis));
+    }
+    dlg.set_app_paintable(true);
+    dlg.connect_draw(|_, cr| {
+        theme::paint_glass(cr);
+        glib::Propagation::Proceed
+    });
     dlg.set_heading("Open With");
     if let Some(w) = dlg.widget().downcast_ref::<gtk::AppChooserWidget>() {
         w.set_show_all(true);
