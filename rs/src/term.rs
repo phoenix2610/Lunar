@@ -156,14 +156,20 @@ impl Term {
     }
 
     pub fn ensure(self: &Rc<Self>) {
+        self.ensure_at(None);
+    }
+
+    /// Create the embedded terminal once, starting its shell in the requested
+    /// directory (rather than the active file pane if they differ).
+    pub fn ensure_at(self: &Rc<Self>, cwd: Option<&Path>) -> bool {
         if self.tried.replace(true) {
-            return;
+            return false;
         }
         let Some(v) = Term::vte() else {
             let filler = gtk::Box::new(gtk::Orientation::Vertical, 0);
             self.panel.pack_start(&filler, true, true, 0);
             filler.show();
-            return;
+            return false;
         };
         unsafe {
             let raw = (v.new)();
@@ -230,8 +236,9 @@ impl Term {
         }
         self.panel.pack_start(&w, true, true, 0);
         w.show();
-        let cwd = (self.hooks.cwd)();
+        let cwd = cwd.map(Path::to_path_buf).unwrap_or_else(|| (self.hooks.cwd)());
         self.spawn(&cwd);
+        true
     }
 
     pub fn spawn(&self, cwd: &Path) {

@@ -2872,14 +2872,24 @@ impl Win {
 
     pub fn term_cd(&self, path: Option<&Path>) {
         let path = path.map(Path::to_path_buf).unwrap_or_else(|| self.st().t().cwd.clone());
+        if !path.is_dir() {
+            self.say("terminal directory is no longer available", RED);
+            return;
+        }
+        let started = self.term.ensure_at(Some(&path));
         self.show_term(true);
         if !self.term.available() {
             self.say("terminal needs vte3 — sudo pacman -S vte3", AMBER);
             return;
         }
+        if started {
+            self.say(&format!("starting terminal in {}", pretty(&path)), ACC);
+            return;
+        }
         if self.term.pid.get() <= 0 {
-            *self.term.last_cwd.borrow_mut() = Some(path.clone());
-            self.say(&format!("terminal → {}", pretty(&path)), ACC);
+            // VTE spawns asynchronously. Do not mark a different directory
+            // as visited or report a cd that was never sent to the shell.
+            self.say("terminal is starting — try again when it's ready", AMBER);
             return;
         }
         if !self.term.shell_idle() {
@@ -3731,6 +3741,65 @@ pub fn install_job_handlers(app: &gtk::Application) {
             answer(dialogs::ask_delete(w.as_ref().map(|w| &w.window), paths, why));
         }),
     });
+}
+
+#[cfg(test)]
+mod terminal_cwd_tests {
+    use super::*;
+
+    // Run alone with a GTK display, libvte, and a fresh XDG_CONFIG_HOME.
+    #[test]
+    #[ignore = "requires a display, libvte, and an isolated config directory"]
+    fn open_terminal_in_selected_folder_on_first_use() {
+        let config = std::env::var_os("XDG_CONFIG_HOME").expect("set an isolated XDG_CONFIG_HOME");
+        assert!(!PathBuf::from(config).join("lunar.json").exists());
+        gtk::init().expect("GTK display");
+        assert!(Term::vte().is_some(), "libvte required");
+        assert!(!cfg_get(|c| c.terminal));
+        let app = gtk::Application::new(None, gio::ApplicationFlags::NON_UNIQUE);
+        app.register(None::<&gio::Cancellable>).unwrap();
+
+        let root = std::env::temp_dir().join(format!("lunar-cwd-test-{}", std::process::id()));
+        let current = root.join("current");
+        let selected = root.join("selected");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&selected).unwrap();
+
+        let w = Win::new(&app, (current.clone(), None), None);
+        assert!(!w.term.available());
+        w.term_cd(Some(&selected));
+        // A second request before VTE's asynchronous spawn completes must
+        // not overwrite the bookkeeping for the directory actually starting.
+        assert_eq!(w.term.pid.get(), 0);
+        w.term_cd(Some(&current));
+
+        let main = glib::MainContext::default();
+        let wait = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() && Instant::now() < deadline {
+                while main.pending() && Instant::now() < deadline {
+                    main.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait(&|| w.term.cwd().is_some() && w.term.shell_idle());
+        let initial = w.term.cwd();
+        let last = w.term.last_cwd.borrow().clone();
+        // Confirm that the already-running shell still honours normal cd.
+        w.term_cd(Some(&current));
+        wait(&|| w.term.cwd().as_ref() == Some(&current));
+        let actual = w.term.cwd();
+        w.term_cd(Some(&root.join("missing")));
+        let after_missing = w.term.last_cwd.borrow().clone();
+        w.window.close();
+        drop(w);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(initial, Some(selected.clone()));
+        assert_eq!(last, Some(selected));
+        assert_eq!(actual, Some(current.clone()));
+        assert_eq!(after_missing, Some(current));
+    }
 }
 
 /// The innermost visible popup menu (a submenu when one is open), for scripted keys.
