@@ -918,10 +918,14 @@ impl Win {
         let iw = 120.0;
         let bx = x + tw.min(w * 0.38) + 14.0;
         let bw = (x + w - bx - iw - cw - 18.0).max(40.0);
-        let ratio = j.ratio();
+        let (ratio, known) = j.progress();
         bar(cr, bx, y + h / 2.0 - 1.5, bw, ratio, ACC, 3.0);
         let sp = j.speed();
-        let info = format!("{}%", (ratio * 100.0).round()) + &if sp > 0.0 { format!(" · {}/s", hsize(sp as u64)) } else { String::new() };
+        let info = if known {
+            format!("{}%", (ratio * 100.0).round()) + &if sp > 0.0 { format!(" · {}/s", hsize(sp as u64)) } else { String::new() }
+        } else {
+            "working…".into()
+        };
         pt.text(bx + bw + 12.0, y, &info).col(T2).px(12.0).vbox(h).go();
         let hot = *hover == Some(Hit::Job(j.id));
         if hot {
