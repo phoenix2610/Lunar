@@ -112,8 +112,17 @@ pub const SX_TYPE: Col = YELLOW_;
 pub const SX_OP: Col = SKY;
 pub const SX_TXT: Col = Col(0xcdd6f4);
 
+pub fn paint_glass(cr: &gtk::cairo::Context) {
+    let _ = cr.set_operator(gtk::cairo::Operator::Source);
+    crate::draw::setc(cr, GLASS, crate::sys::cfg_get(|c| c.glass));
+    let _ = cr.paint();
+    let _ = cr.set_operator(gtk::cairo::Operator::Over);
+    crate::draw::setc(cr, WASH, 0.035);
+    let _ = cr.paint();
+}
+
 const CSS_TPL: &str = r#"
-window.lunar, window.lunar > * { background: transparent; }
+window.lunar, window.lunar > *, window.lunar-dialog, window.lunar-dialog > * { background: transparent; }
 .lunar-paned > separator { background: {T1@0.07}; background-image: none; border: none;
                            box-shadow: none; min-height: 1px; margin: 0; }
 .lunar-paned > separator:hover { background-color: {MAUVE@0.45}; }
@@ -151,8 +160,8 @@ menu menuitem .accel { color: {T1@0.42}; font-family: '{MONO}'; font-size: 10px;
 menu separator { background-color: {T1@0.09}; margin: 5px 4px; min-height: 1px; }
 menu arrow { color: {T1@0.5}; }
 
-.lunar-dialog { background-color: {BASE}; color: {T1}; }
-.lunar-dialog headerbar, .lunar-dialog .titlebar { background: {MANTLE}; background-image: none;
+.lunar-dialog { background-color: transparent; color: {T1}; }
+.lunar-dialog headerbar, .lunar-dialog .titlebar { background: {S0@0.34}; background-image: none;
                                                     border: none; box-shadow: none; color: {T1}; }
 .lunar-dialog headerbar .title { color: {T1}; font-weight: 600; }
 .lunar-dialog label { color: {T1}; font-family: '{UI}'; }

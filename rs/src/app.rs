@@ -87,6 +87,8 @@ pub fn run() -> glib::ExitCode {
         app.add_action(&act);
         win::install_job_handlers(app);
         sys::import_legacy_actions();
+        quit_cleanly_on_signals(app);
+        std::thread::spawn(crate::convert::sweep_stale);
     });
 
     app.connect_activate(|app| {
@@ -115,6 +117,34 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
+/// SIGTERM / SIGINT / SIGHUP (logout, `kill`, Ctrl+C in a terminal) cancel running jobs and quit
+/// once they've stopped, so conversions remove their work folders and kill their tools. Jobs get a
+/// few seconds; a second signal quits at once (the next start sweeps whatever is left).
+fn quit_cleanly_on_signals(app: &gtk::Application) {
+    thread_local! {
+        static STOPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let app = app.clone();
+        glib::unix_signal_add_local(sig, move || {
+            if STOPPING.with(|s| s.replace(true)) {
+                std::process::exit(128 + sig);
+            }
+            crate::fileops::cancel_all();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let app = app.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || {
+                if crate::fileops::any_running() && std::time::Instant::now() < deadline {
+                    return glib::ControlFlow::Continue;
+                }
+                app.quit();
+                glib::ControlFlow::Break
+            });
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
 fn open_picker(app: &gtk::Application, out: PathBuf, start: PathBuf) {
     let start = if start.is_dir() { start } else { model::home() };
     new_window(app, start, None, Some(out));
@@ -124,6 +154,7 @@ pub fn new_window(app: &gtk::Application, folder: PathBuf, select: Option<String
     let w = Win::new(app, (folder, select), pick);
     SERVICE_HOLD.with(|h| h.borrow_mut().take());
     w.window.present();
+    crate::update::check_on_launch();
     w
 }
 

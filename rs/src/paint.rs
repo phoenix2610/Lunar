@@ -36,12 +36,7 @@ fn round_seg(cr: &Context, x: f64, y0: f64, w: f64, y1: f64, ru: f64, rd: f64) {
 
 impl Win {
     pub fn draw_bg(&self, cr: &Context) {
-        cr.set_operator(gtk::cairo::Operator::Source);
-        setc(cr, GLASS, cfg_get(|c| c.glass));
-        let _ = cr.paint();
-        cr.set_operator(gtk::cairo::Operator::Over);
-        setc(cr, WASH, 0.035);
-        let _ = cr.paint();
+        crate::theme::paint_glass(cr);
     }
 
     pub fn draw_pane(self: &Rc<Self>, pane: &Pane, cr: &Context) {
@@ -862,6 +857,28 @@ impl Win {
         }
         let mut rx = w - 10.0;
         let cur = s.mode();
+        let avail = crate::update::available();
+        let ux = rx - 24.0;
+        let on = *hover == Some(Hit::Update);
+        if avail || on {
+            rrect(cr, ux, (h - 24.0) / 2.0, 24.0, 24.0, 6.0);
+            setc(cr, if avail { ACC } else { T1 }, if avail { 0.14 } else { 0.07 });
+            fill(cr);
+        }
+        pt.glyph(ux + 12.0, 0.0, G_REFRESH, if avail { ACC } else if on { T1 } else { T3 }, 14.0)
+            .vbox(h)
+            .a(if avail { 1.0 } else if on { 0.85 } else { 0.58 })
+            .go();
+        if avail {
+            cr.arc(ux + 19.5, 8.0, 3.2, 0.0, 2.0 * PI);
+            setc(cr, BASE, 1.0);
+            fill(cr);
+            cr.arc(ux + 19.5, 8.0, 2.1, 0.0, 2.0 * PI);
+            setc(cr, ACC, 1.0);
+            fill(cr);
+        }
+        hits.push((Hit::Update, (ux, 2.0, 24.0, h - 4.0)));
+        rx = ux - 2.0;
         for mo in Mode::ALL.iter().rev() {
             rx -= 30.0;
             let (act, on) = (cur == *mo, *hover == Some(Hit::Mode(*mo)));
@@ -918,10 +935,14 @@ impl Win {
         let iw = 120.0;
         let bx = x + tw.min(w * 0.38) + 14.0;
         let bw = (x + w - bx - iw - cw - 18.0).max(40.0);
-        let ratio = j.ratio();
+        let (ratio, known) = j.progress();
         bar(cr, bx, y + h / 2.0 - 1.5, bw, ratio, ACC, 3.0);
         let sp = j.speed();
-        let info = format!("{}%", (ratio * 100.0).round()) + &if sp > 0.0 { format!(" · {}/s", hsize(sp as u64)) } else { String::new() };
+        let info = if known {
+            format!("{}%", (ratio * 100.0).round()) + &if sp > 0.0 { format!(" · {}/s", hsize(sp as u64)) } else { String::new() }
+        } else {
+            "working…".into()
+        };
         pt.text(bx + bw + 12.0, y, &info).col(T2).px(12.0).vbox(h).go();
         let hot = *hover == Some(Hit::Job(j.id));
         if hot {
@@ -1045,7 +1066,7 @@ impl Win {
                 let dx = ind;
                 pt.glyph(ix + dx, y + 5.0, if d.removable { G_USB } else { G_DISK }, T2, 16.0).vbox(24.0).go();
                 let mut rw = 0.0;
-                if d.removable {
+                if d.removable && d.mounted {
                     let eon = *hover == Some(Hit::Eject(d.path.clone()));
                     if eon {
                         cr.arc(w - 28.0, y + 17.0, 11.0, 0.0, 2.0 * PI);
@@ -1056,8 +1077,14 @@ impl Win {
                     hits.push((Hit::Eject(d.path.clone()), (w - 40.0, y + 5.0, 24.0, 24.0)));
                     rw = 28.0;
                 }
-                let free = format!("{} free", hsize(d.free));
-                let fw = pt.w(&free, 11.0);
+                let note = if !d.mounted {
+                    "unmounted".to_string()
+                } else if !d.removable {
+                    format!("{} free", hsize(d.free))
+                } else {
+                    String::new()
+                };
+                let fw = if note.is_empty() { 0.0 } else { pt.w(&note, 11.0) };
                 pt.text(lx + dx, y + 5.0, &d.label)
                     .px(13.0)
                     .wt(if active { 500 } else { 400 })
@@ -1065,11 +1092,13 @@ impl Win {
                     .maxw(w - lx - dx - 26.0 - rw - fw)
                     .a(if active || on { 1.0 } else { 0.86 })
                     .go();
-                if !d.removable {
-                    pt.text(w - 20.0, y + 5.0, &free).col(T3).px(11.0).right().vbox(24.0).go();
+                if !note.is_empty() {
+                    pt.text(w - 20.0, y + 5.0, &note).col(T3).px(11.0).right().vbox(24.0).go();
                 }
-                let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
-                bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                if d.mounted {
+                    let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
+                    bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                }
                 hits.push((Hit::Device(d.path.clone()), (8.0, y, w - 17.0, rh)));
                 y += rh + 2.0;
             }
