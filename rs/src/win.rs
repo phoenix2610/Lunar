@@ -112,6 +112,7 @@ pub enum Hit {
     Open(PathBuf),
     Child(PathBuf),
     Hero(PathBuf),
+    Update,
 }
 
 #[derive(Clone, Debug)]
@@ -3295,6 +3296,8 @@ impl Win {
         m.append(&menu_item("Open in New Window", Some("window-new"), Some("Ctrl+N"), true, self.cb(|w| w.new_window_here())));
         m.append(&gtk::SeparatorMenuItem::new());
         m.append(&menu_item("Properties…", Some("document-properties"), Some("Alt+Enter"), true, self.cb(|w| w.op_properties())));
+        m.append(&gtk::SeparatorMenuItem::new());
+        m.append(&menu_item("Check for Updates…", Some("software-update-available"), Some("F9"), true, self.cb(|w| w.check_updates())));
         m
     }
 
@@ -3389,6 +3392,20 @@ impl Win {
             "split" => self.toggle_split(),
             _ => {}
         }
+    }
+
+    pub fn check_updates(self: &Rc<Self>) {
+        let dir = self.st().t().cwd.clone();
+        if crate::update::check_for_updates(Some(&self.window)) {
+            match crate::update::restart(&dir) {
+                Ok(()) => self.app.quit(),
+                Err(e) => self.say(&e, RED),
+            }
+        }
+    }
+
+    pub fn refresh_update_icon(&self) {
+        self.status.queue_draw();
     }
 
     pub fn edit_location(&self) {

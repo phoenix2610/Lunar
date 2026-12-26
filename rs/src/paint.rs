@@ -36,12 +36,7 @@ fn round_seg(cr: &Context, x: f64, y0: f64, w: f64, y1: f64, ru: f64, rd: f64) {
 
 impl Win {
     pub fn draw_bg(&self, cr: &Context) {
-        cr.set_operator(gtk::cairo::Operator::Source);
-        setc(cr, GLASS, cfg_get(|c| c.glass));
-        let _ = cr.paint();
-        cr.set_operator(gtk::cairo::Operator::Over);
-        setc(cr, WASH, 0.035);
-        let _ = cr.paint();
+        crate::theme::paint_glass(cr);
     }
 
     pub fn draw_pane(self: &Rc<Self>, pane: &Pane, cr: &Context) {
@@ -862,6 +857,28 @@ impl Win {
         }
         let mut rx = w - 10.0;
         let cur = s.mode();
+        let avail = crate::update::available();
+        let ux = rx - 24.0;
+        let on = *hover == Some(Hit::Update);
+        if avail || on {
+            rrect(cr, ux, (h - 24.0) / 2.0, 24.0, 24.0, 6.0);
+            setc(cr, if avail { ACC } else { T1 }, if avail { 0.14 } else { 0.07 });
+            fill(cr);
+        }
+        pt.glyph(ux + 12.0, 0.0, G_REFRESH, if avail { ACC } else if on { T1 } else { T3 }, 14.0)
+            .vbox(h)
+            .a(if avail { 1.0 } else if on { 0.85 } else { 0.58 })
+            .go();
+        if avail {
+            cr.arc(ux + 19.5, 8.0, 3.2, 0.0, 2.0 * PI);
+            setc(cr, BASE, 1.0);
+            fill(cr);
+            cr.arc(ux + 19.5, 8.0, 2.1, 0.0, 2.0 * PI);
+            setc(cr, ACC, 1.0);
+            fill(cr);
+        }
+        hits.push((Hit::Update, (ux, 2.0, 24.0, h - 4.0)));
+        rx = ux - 2.0;
         for mo in Mode::ALL.iter().rev() {
             rx -= 30.0;
             let (act, on) = (cur == *mo, *hover == Some(Hit::Mode(*mo)));
