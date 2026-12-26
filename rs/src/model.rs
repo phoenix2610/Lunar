@@ -1,7 +1,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -585,39 +585,50 @@ pub fn disk_usage(p: &Path) -> Option<Disk> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     pub label: String,
+    /// Mount point when mounted; the block device when unmounted.
     pub path: PathBuf,
+    /// The backing block device, e.g. `/dev/sda1`.
+    pub source: PathBuf,
     pub free: u64,
     pub pct: f64,
     pub removable: bool,
+    pub mounted: bool,
 }
 
+const FS_TYPES: &[&str] =
+    &["btrfs", "ext4", "ext3", "ext2", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs", "zfs"];
+
+/// Partition types that are firmware/recovery bookkeeping, not drives to open.
+const HIDDEN_PARTTYPES: &[&str] = &[
+    "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", // EFI System
+    "21686148-6449-6e6f-744e-656564454649", // BIOS boot
+    "de94bba4-06d1-4d40-a16a-bfd50179d6ac", // Windows recovery
+];
+
 pub fn read_devices() -> Vec<Device> {
-    const FS: &[&str] =
-        &["btrfs", "ext4", "ext3", "ext2", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs", "zfs"];
-    let Ok(m) = fs::read_to_string("/proc/mounts") else { return vec![] };
-    let mut best: Vec<(String, String)> = Vec::new();
-    for line in m.lines() {
-        let mut it = line.split_whitespace();
-        let (Some(dev), Some(mnt), Some(fs_)) = (it.next(), it.next(), it.next()) else { continue };
-        let mnt = mnt.replace("\\040", " ");
-        if !FS.contains(&fs_) || ["/var/", "/snap", "/proc", "/sys"].iter().any(|p| mnt.starts_with(p)) {
-            continue;
-        }
-        if mnt.starts_with("/run/") && !mnt.starts_with("/run/media/") {
-            continue;
-        }
-        match best.iter_mut().find(|(d, _)| d == dev) {
-            Some(b) => {
-                if mnt.len() < b.1.len() {
-                    b.1 = mnt;
-                }
+    let mut out: Vec<Device> = Vec::new();
+    if let Ok(m) = fs::read_to_string("/proc/mounts") {
+        let mut best: Vec<(String, String)> = Vec::new();
+        for line in m.lines() {
+            let mut it = line.split_whitespace();
+            let (Some(dev), Some(mnt), Some(fs_)) = (it.next(), it.next(), it.next()) else { continue };
+            let mnt = mnt.replace("\\040", " ");
+            if !FS_TYPES.contains(&fs_) || ["/var/", "/snap", "/proc", "/sys"].iter().any(|p| mnt.starts_with(p)) {
+                continue;
             }
-            None => best.push((dev.to_string(), mnt)),
+            if mnt.starts_with("/run/") && !mnt.starts_with("/run/media/") {
+                continue;
+            }
+            match best.iter_mut().find(|(d, _)| d == dev) {
+                Some(b) => {
+                    if mnt.len() < b.1.len() {
+                        b.1 = mnt;
+                    }
+                }
+                None => best.push((dev.to_string(), mnt)),
+            }
         }
-    }
-    let mut out: Vec<Device> = best
-        .into_iter()
-        .filter_map(|(_, mnt)| {
+        out.extend(best.into_iter().filter_map(|(dev, mnt)| {
             let p = PathBuf::from(&mnt);
             let u = disk_usage(&p)?;
             let removable = mnt.starts_with("/run/media/");
@@ -632,11 +643,78 @@ pub fn read_devices() -> Vec<Device> {
                 pct: if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 },
                 free: u.free,
                 path: p,
+                source: PathBuf::from(dev),
                 removable,
+                mounted: true,
             })
-        })
-        .collect();
-    out.sort_by(|a, b| (a.path != Path::new("/"), &a.path).cmp(&(b.path != Path::new("/"), &b.path)));
+        }));
+    }
+    for d in unmounted_devices() {
+        if !out.iter().any(|x| x.source == d.source) {
+            out.push(d);
+        }
+    }
+    out.sort_by(|a, b| {
+        let key = |d: &Device| {
+            let name = if d.mounted { d.path.to_string_lossy().into_owned() } else { d.label.to_lowercase() };
+            (d.path != Path::new("/"), !d.mounted, name)
+        };
+        key(a).cmp(&key(b))
+    });
+    out
+}
+
+fn unmounted_devices() -> Vec<Device> {
+    let out = Command::new("lsblk")
+        .args(["-J", "-b", "-o", "PATH,LABEL,FSTYPE,TYPE,SIZE,MOUNTPOINTS,RM,TRAN,PARTTYPE"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return vec![] };
+    if !out.status.success() {
+        return vec![];
+    }
+    parse_unmounted(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_unmounted(json: &str) -> Vec<Device> {
+    fn walk(node: &serde_json::Value, out: &mut Vec<Device>, seen: &mut HashSet<PathBuf>) {
+        let text = |k: &str| node.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let ty = text("type");
+        let fstype = text("fstype");
+        let path = text("path");
+        let label = text("label").trim();
+        let parttype = text("parttype");
+        let mounted = node.get("mountpoints").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty());
+        if !mounted
+            && !path.is_empty()
+            && ty != "loop"
+            && !path.starts_with("/dev/loop")
+            && FS_TYPES.contains(&fstype)
+            && !HIDDEN_PARTTYPES.contains(&parttype)
+        {
+            let size = node.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let p = PathBuf::from(path);
+            if size > 0 && seen.insert(p.clone()) {
+                let usb = text("tran") == "usb" || node.get("rm").and_then(|v| v.as_bool()).unwrap_or(false);
+                let name = if label.is_empty() { format!("{} Volume", hsize(size)) } else { label.to_string() };
+                out.push(Device { label: name, path: p.clone(), source: p, free: 0, pct: 0.0, removable: usb, mounted: false });
+            }
+        }
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for c in children {
+                walk(c, out, seen);
+            }
+        }
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return vec![] };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(devs) = v.get("blockdevices").and_then(|v| v.as_array()) {
+        for d in devs {
+            walk(d, &mut out, &mut seen);
+        }
+    }
     out
 }
 
@@ -796,6 +874,34 @@ pub fn is_exec_dir(p: &Path) -> bool {
 pub fn is_special_file(m: &fs::Metadata) -> bool {
     let t = m.file_type();
     t.is_fifo() || t.is_socket() || t.is_block_device() || t.is_char_device()
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn unmounted_partitions_are_listed_but_recovery_is_not() {
+        let json = r#"{"blockdevices":[
+            {"path":"/dev/sda","type":"disk","fstype":null,"mountpoints":[],"children":[
+                {"path":"/dev/sda1","label":"4 TB","fstype":"ntfs","type":"part","size":4000785964544,"mountpoints":[],"rm":false,"tran":null,"parttype":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"}
+            ]},
+            {"path":"/dev/nvme0n1","type":"disk","fstype":null,"mountpoints":[],"children":[
+                {"path":"/dev/nvme0n1p4","label":null,"fstype":"ntfs","type":"part","size":321169391616,"mountpoints":[],"rm":false,"tran":null,"parttype":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"},
+                {"path":"/dev/nvme0n1p5","label":null,"fstype":"ntfs","type":"part","size":935329792,"mountpoints":[],"rm":false,"tran":null,"parttype":"de94bba4-06d1-4d40-a16a-bfd50179d6ac"},
+                {"path":"/dev/nvme0n1p1","label":"OMARCHY_EFI","fstype":"vfat","type":"part","size":2147483648,"mountpoints":["/boot"],"rm":false,"tran":null,"parttype":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+                {"path":"/dev/nvme0n1p2","label":null,"fstype":"crypto_LUKS","type":"part","size":675933061120,"mountpoints":[],"rm":false,"tran":null,"parttype":"0fc63daf-8483-4772-8e79-3d69d8477de4"}
+            ]}
+        ]}"#;
+        let got = parse_unmounted(json);
+        assert_eq!(got.len(), 2);
+        let drive = got.iter().find(|d| d.source == Path::new("/dev/sda1")).unwrap();
+        assert_eq!(drive.label, "4 TB");
+        assert!(!drive.mounted);
+        assert_eq!(drive.path, Path::new("/dev/sda1"));
+        let other = got.iter().find(|d| d.source == Path::new("/dev/nvme0n1p4")).unwrap();
+        assert_eq!(other.label, "299 GB Volume");
+    }
 }
 
 #[cfg(test)]

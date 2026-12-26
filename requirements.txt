@@ -1,0 +1,59 @@
+# Lunar — system requirements
+#
+# Lunar is a Rust/GTK3 program, so nothing here goes through pip: these are system packages.
+# Package names are given as  Arch | Debian/Ubuntu | Fedora.
+#
+# The conversion, archive and update tools are optional. The right-click menu only offers what the installed tools
+# can do, so missing one hides those entries instead of breaking anything. Install the tools for
+# the conversions you want.
+
+# --- Needed to run --------------------------------------------------------------------------
+gtk3            # GTK 3.24 + cairo + pango        gtk3 | libgtk-3-0 | gtk3
+vte3            # built-in terminal (loaded at    vte3 | libvte-2.91-0 | vte291
+                #   runtime; Lunar runs without it, minus the terminal)
+
+# --- Needed to build ------------------------------------------------------------------------
+rust            # cargo + rustc (edition 2021)    rust | cargo rustc | cargo rust
+gtk3 headers    # for gtk-rs                      gtk3 | libgtk-3-dev | gtk3-devel
+pkgconf         # finds the GTK libraries         pkgconf | pkg-config | pkgconf-pkg-config
+
+# --- Conversions and compression (right-click › Convert To / PDF · Image · Video Tools) -------
+pandoc          # Markdown, HTML, LaTeX, RST, Org, EPUB, DOCX/ODT ↔ each other
+                #                                 pandoc-cli | pandoc | pandoc
+libreoffice     # anything → PDF; Word/ODT/RTF; spreadsheets (XLSX/ODS/CSV); slides (PPTX/ODP)
+                #   command: soffice              libreoffice-fresh | libreoffice | libreoffice
+calibre         # e-books (EPUB/MOBI/AZW3/FB2) and PDF → Word/EPUB
+                #   command: ebook-convert        calibre | calibre | calibre
+ghostscript     # PDF compression: three levels and "Compress to a Size…"
+                #   command: gs                   ghostscript | ghostscript | ghostscript
+poppler         # PDF merge/split, pages → PNG/JPEG, PDF → text/Markdown, page counts
+                #   commands: pdfunite pdfseparate pdftoppm pdftotext pdftohtml pdfinfo
+                #                                 poppler | poppler-utils | poppler-utils
+imagemagick     # image conversion, "Compress to a Size…" for images, images → one PDF
+                #   ImageMagick 7 (command: magick); Debian/Ubuntu releases that still ship
+                #   ImageMagick 6 have no `magick` command, so image tools stay hidden there
+                #                                 imagemagick | imagemagick | ImageMagick
+  libheif       # HEIC/AVIF input and AVIF output for ImageMagick
+                #                                 libheif | libheif1 (+ libheif-plugin-libde265 for HEIC on newer releases) | libheif
+  librsvg       # SVG input for ImageMagick       librsvg | librsvg2-bin | librsvg2
+ffmpeg          # audio/video conversion, video "Compress to a Size…" and quick presets
+                #   commands: ffmpeg ffprobe; uses the libx264, libopus, libmp3lame, libvorbis,
+                #   aac and flac encoders. On Fedora take ffmpeg from RPM Fusion: the stock
+                #   ffmpeg-free has no libx264.
+                #                                 ffmpeg | ffmpeg | ffmpeg (RPM Fusion)
+
+# --- Archives (double-click / right-click › Extract Here) ------------------------------------
+unzip           # .zip, .jar, .whl                unzip | unzip | unzip
+libarchive      # tar.*, .deb, .rpm, .iso, more   libarchive | libarchive-tools | bsdtar
+                #   command: bsdtar (GNU tar covers plain tarballs without it)
+7zip            # .7z, .rar                       7zip | 7zip (p7zip-full on older) | 7zip
+
+# --- In-app updates -------------------------------------------------------------------------
+curl            # update checks and downloads     curl | curl | curl
+
+# One line, everything (Arch):
+#   sudo pacman -S --needed gtk3 vte3 pandoc-cli libreoffice-fresh calibre ghostscript poppler \
+#       imagemagick libheif librsvg ffmpeg unzip libarchive 7zip curl
+# Debian / Ubuntu:
+#   sudo apt install libgtk-3-0 libvte-2.91-0 pandoc libreoffice calibre ghostscript poppler-utils \
+#       imagemagick libheif1 librsvg2-bin ffmpeg unzip libarchive-tools 7zip curl

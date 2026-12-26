@@ -30,7 +30,13 @@ Mocha, mauve accent), white type, and icons drawn in colour.
   <br><em>Bulk Rename (<code>F2</code> with several files selected): find/replace, numbering and case, with a live preview</em>
 </p>
 
-The screenshots are rendered by lunar itself (`LUNAR_SNAPSHOT`, see [Run](#run)) from a demo home folder.
+| | |
+|---|---|
+| ![Right-click a Markdown file, Convert To, PDF: the PDF appears beside it](docs/screenshots/convert-md-to-pdf.gif) | ![Image Tools, Compress to a Size: a 1.5 MB 4K PNG becomes 297 KB](docs/screenshots/compress-image.gif) |
+| **Convert To**: right-click `Lunar guide.md` › Convert To › PDF, and the PDF lands next to it | **Compress to a Size…**: a 1.5 MB 4K PNG asked to fit 0.3 MB comes out at 297 KB |
+
+The screenshots are rendered by lunar itself (`LUNAR_SNAPSHOT`, see [Run](#run)) from a demo home folder;
+the two clips are recordings of real runs (the compression wait is shown at 4×).
 
 ## Files
 
@@ -77,6 +83,11 @@ window in the running instance. `lunar --service` runs it windowless for D-Bus a
   Results show where each file lives, and `Esc` returns to the folder.
 - **Command bar**: New, then cut, copy, paste, rename and trash, then Sort, View and `⋯` (more). On the
   right are the Split, Terminal and Details toggles.
+- **Updates**: the small status-bar icon next to the view toggles checks GitHub's latest Lunar
+  release in the background on launch (and via `F9` or `⋯` → *Check for Updates…*). A dot appears
+  on it when a newer release is available; clicking downloads the `lunar` binary in a themed dialog
+  with a progress bar, verifies its SHA-256 and replaces the running executable. *Restart Now*
+  relaunches into it.
 - **Split view** (`Ctrl+\`, or Split in the command bar): two folders side by side. Each pane has a title
   with its path, an item count and a `×`; the active one is highlighted and the other's selection goes
   grey. The address bar, sidebar, details pane and status bar follow the active pane. `Tab` or a click
@@ -109,7 +120,8 @@ remembers it for that folder.
 - **Your folders**: Desktop, Documents, Downloads (with a count of new downloads), Pictures, Music and
   Videos, plus any pinned folders (GTK bookmarks, shared with other GTK file managers). `Ctrl+D` pins
   the current folder, and right-click unpins it.
-- **This PC** shows your drives with usage bars and free space. Removable drives get an eject button.
+- **This PC** shows your drives with usage bars and free space. Unmounted volumes are listed too and
+  mount when clicked. Removable drives get an eject button.
 - **Network** shows GVfs network mounts, plus Google Drive, WhatsApp and any other cloud or messaging app
   in your launcher. Clicking one opens it in a window of its own beside lunar (see *Run*).
 - **Trash** shows its item count.
@@ -129,9 +141,28 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
   and clash detection; swaps like `a↔b` work.
 - **Properties** (Alt+Enter): type, size (folders counted in the background), times, link target,
   owner, editable permissions, and the default app for the file type.
-- **Right-click**: Open With (+ *Other Application…*), your custom actions, Send To, Cut / Copy /
-  Copy Path / Paste, Trash, Delete, Rename, Open in New Tab / Window, Pin to Sidebar, Properties.
+- **Right-click**: Open With (+ *Other Application…*), Extract Here / Extract to a folder for archives,
+  your custom actions, Send To, Cut / Copy / Copy Path / Paste, Trash, Delete, Rename, Open in New
+  Tab / Window, Pin to Sidebar, Properties.
   Right-clicking empty space adds View, Sort By and Create Folder / Document (from `~/Templates` too).
+- **Archives**: double-clicking a zip, tar, 7z, rar, deb, rpm, iso, jar or wheel extracts it into a
+  folder beside the archive; right-click also offers *Extract Here* and *Extract to “name/”*. This
+  uses `unzip`, `bsdtar` / `tar`, or `7z` (whichever is installed). Progress is shown in the status
+  bar; Cancel stops the extractor and removes a destination folder it created. Encrypted archives
+  aren't supported yet.
+- **Convert** (right-click): *Convert To* offers only what your installed tools can do — documents
+  (Markdown, HTML, Word, ODT, RTF, LaTeX, EPUB … ↔ each other and PDF) via pandoc and LibreOffice,
+  spreadsheets and slides via LibreOffice, PDF → Word / EPUB / Markdown / text via Calibre and poppler,
+  e-books via Calibre, images via ImageMagick (HEIC, AVIF, SVG in), audio and video via ffmpeg.
+  *PDF Tools*: **Compress to a Size…** (say 40 MB → 25 MB: Ghostscript lowers image resolution and
+  quality only as far as needed to fit, text stays sharp), three quick compression levels, merge,
+  split into pages, pages to images.
+  *Video Tools*: **Compress to a Size…** (two-pass H.264 at exactly the bitrate that fits; the
+  resolution drops only when needed) and quick 720p / 1080p / full-size presets. *Image Tools*:
+  **Compress to a Size…** (photos keep their format and lose quality, then dimensions; PNG / BMP /
+  TIFF become an optimised PNG) and combine images into one PDF.
+  Results land next to the original (`name.docx`, or `name (converted).docx` if taken) — nothing is
+  ever overwritten — with progress and `✕ CANCEL` in the status line.
 - **Clipboard** uses `x-special/gnome-copied-files`, so copy/paste works with Nautilus, Nemo, Thunar.
 - **Opening files** never picks a web browser for a non-web file; lunar prefers real viewers/editors,
   and terminal editors (nvim) open inside lunar's terminal.
@@ -161,6 +192,7 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
 | type · `Esc` | filter · clear | **Terminal** | |
 | `Ctrl+H` | hidden files | `F12` · `F4` | show / hide · `cd` here |
 | `Ctrl+D` | pin folder to the sidebar | `Ctrl+`` · `Tab` | files ⇄ terminal (`Tab` switches pane in split view) |
+| | | `F9` | check for updates |
 | `Ctrl+= / - / 0` | glass tint | `Ctrl+Shift+C / V` | copy / paste (files paste as quoted paths) |
 | | | `Ctrl+Shift+L` | link: files follow terminal `cd` |
 | **Split view** | | | |
@@ -178,6 +210,9 @@ Settings persist in `~/.config/lunar.json`.
 ## Run
 
 Needs `vte3` (`sudo pacman -S vte3`). `lunar [folder|file]`, the launcher, or Super+E.
+Conversions and compression use optional command-line tools (pandoc, LibreOffice, Calibre, Ghostscript,
+poppler, ImageMagick, ffmpeg): [`requirements.txt`](requirements.txt) lists what each one enables and the
+package names.
 lunar tiles like any other app (no float/size rule in `~/.config/hypr/conf/windowrule.conf`; its dialogs
 float on their own). Below 1100px wide (for example, tiled next to Drive) the details pane folds away and
 the sidebar slims down.

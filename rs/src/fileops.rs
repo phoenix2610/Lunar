@@ -29,6 +29,8 @@ pub enum JobKind {
     Link,
     Trash,
     Delete,
+    Extract,
+    Convert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,7 +42,7 @@ pub enum State {
 }
 
 pub fn split_ext(name: &str) -> (String, String) {
-    if let Some(i) = name.find(".tar.") {
+    if let Some(i) = name.to_ascii_lowercase().find(".tar.") {
         let ext = &name[i..];
         if i > 0 && ext[5..].chars().all(|c| c.is_ascii_alphanumeric()) && ext.len() > 5 {
             return (name[..i].to_string(), ext.to_string());
@@ -99,6 +101,55 @@ pub fn io_msg(e: &std::io::Error) -> String {
     crate::model::capitalize(&s)
 }
 
+/// True when both paths name the very same inode (a case-only rename on a case-insensitive filesystem).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// rename(2) that never replaces an existing `dst` (renameat2 RENAME_NOREPLACE, checked atomically by the kernel).
+/// Filesystems without RENAME_NOREPLACE fall back to check-then-rename.
+pub(crate) fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (s, d) = (c(src)?, c(dst)?);
+    let r = unsafe { libc::renameat2(libc::AT_FDCWD, s.as_ptr(), libc::AT_FDCWD, d.as_ptr(), libc::RENAME_NOREPLACE) };
+    if r == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {
+            if exists(dst) {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            fs::rename(src, dst)
+        }
+        _ => Err(e),
+    }
+}
+
+/// Move `src` to `dst` without ever clobbering a different file. A `dst` that already is `src`
+/// (only the letter case differs, on a case-insensitive filesystem) is renamed in place.
+fn move_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if exists(dst) && same_file(src, dst) {
+        fs::rename(src, dst)
+    } else {
+        rename_noreplace(src, dst)
+    }
+}
+
+fn clash_msg(e: &std::io::Error, name: &str) -> String {
+    if e.raw_os_error() == Some(libc::EEXIST) || e.raw_os_error() == Some(libc::ENOTEMPTY) {
+        format!("“{name}” already exists")
+    } else {
+        io_msg(e)
+    }
+}
+
 pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if let Some(b) = name_problem(new_name) {
         return Err(b);
@@ -107,10 +158,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst == path {
         return Ok(dst);
     }
-    if exists(&dst) && dst.to_string_lossy().to_lowercase() != path.to_string_lossy().to_lowercase() {
-        return Err(format!("“{new_name}” already exists"));
-    }
-    fs::rename(path, &dst).map_err(|e| io_msg(&e))?;
+    move_safe(path, &dst).map_err(|e| clash_msg(&e, new_name))?;
     Ok(dst)
 }
 
@@ -142,6 +190,26 @@ pub fn create_file(parent_: &Path, name: &str, template: Option<&Path>) -> Resul
     Ok(p)
 }
 
+/// A fresh, unguessable hidden name in `dir` for staging a rename (never an existing entry: callers
+/// move onto it with rename_noreplace, and retry on the rare collision).
+fn stage_name(dir: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    dir.join(format!(".lunar-rename-{:016x}", h.finish()))
+}
+
+fn stage_move(old: &Path) -> std::io::Result<PathBuf> {
+    for _ in 0..16 {
+        let tmp = stage_name(&parent(old));
+        match rename_noreplace(old, &tmp) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => continue,
+            r => return r.map(|_| tmp),
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+}
+
 pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let plan: Vec<(PathBuf, PathBuf)> =
         pairs.iter().filter(|(o, n)| file_name(o) != *n).map(|(o, n)| (o.clone(), parent(o).join(n))).collect();
@@ -150,51 +218,66 @@ pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)
     if targets.windows(2).any(|w| w[0] == w[1]) {
         return Err("Two files would get the same name".into());
     }
-    let olds: std::collections::HashSet<&PathBuf> = plan.iter().map(|(o, _)| o).collect();
     for (_, new) in &plan {
         if let Some(b) = name_problem(&file_name(new)) {
             return Err(b);
         }
-        if exists(new) && !olds.contains(new) {
+        // A target may only "exist" if it is one of the files being renamed (a swap, or a case-only rename).
+        if exists(new) && !plan.iter().any(|(o, _)| o == new || same_file(o, new)) {
             return Err(format!("“{}” already exists", file_name(new)));
         }
     }
+    // Two phases so swaps (a↔b) work: every file first moves to a private staging name, then to its
+    // new name. No step can replace a file: staging names are fresh and every move is no-replace, so
+    // a file that appears at a target meanwhile stops the rename instead of being overwritten.
     let mut stage: Vec<(PathBuf, PathBuf, PathBuf)> = vec![];
-    let mut done = vec![];
-    let res: Result<(), std::io::Error> = (|| {
-        for (i, (old, new)) in plan.iter().enumerate() {
-            let tmp = parent(old).join(format!(".lunar-rename-{}-{i}", std::process::id()));
-            fs::rename(old, &tmp)?;
-            stage.push((tmp, old.clone(), new.clone()));
-        }
-        for (tmp, old, new) in &stage {
-            fs::rename(tmp, new)?;
-            done.push((old.clone(), new.clone()));
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        for (tmp, old, new) in &stage {
-            for src in [new, tmp] {
-                if exists(src) && !exists(old) {
-                    let _ = fs::rename(src, old);
-                }
+    let mut done: Vec<usize> = vec![];
+    let mut failed: Option<(std::io::Error, String)> = None;
+    for (old, new) in &plan {
+        match stage_move(old) {
+            Ok(tmp) => stage.push((tmp, old.clone(), new.clone())),
+            Err(e) => {
+                failed = Some((e, file_name(old)));
+                break;
             }
         }
-        return Err(io_msg(&e));
     }
-    Ok(done)
+    if failed.is_none() {
+        for (i, (tmp, _, new)) in stage.iter().enumerate() {
+            if let Err(e) = rename_noreplace(tmp, new) {
+                failed = Some((e, file_name(new)));
+                break;
+            }
+            done.push(i);
+        }
+    }
+    let Some((e, name)) = failed else {
+        return Ok(stage.into_iter().map(|(_, old, new)| (old, new)).collect());
+    };
+    // Roll back: finished files go back to their staging names first (so a swap can unwind), then
+    // everything staged returns to its original name.
+    for &i in &done {
+        let (tmp, _, new) = &stage[i];
+        let _ = rename_noreplace(new, tmp);
+    }
+    for (tmp, old, _) in &stage {
+        let _ = rename_noreplace(tmp, old);
+    }
+    Err(clash_msg(&e, &name))
 }
 
 #[derive(Default)]
 pub struct Prog {
     pub total: u64,
     pub done: u64,
+    pub pct: Option<f64>,
     pub items: usize,
     pub items_done: usize,
     pub current: String,
     pub errors: Vec<String>,
     pub results: Vec<PathBuf>,
+    /// Things worth telling the user about a finished job that aren't errors.
+    pub notes: Vec<String>,
     policy: Option<Choice>,
 }
 
@@ -204,6 +287,8 @@ pub struct Job {
     pub kind: JobKind,
     pub sources: Vec<PathBuf>,
     pub dest: Option<PathBuf>,
+    /// What a Convert job does.
+    pub op: Option<crate::convert::Op>,
     pub cancel: gio::Cancellable,
     pub p: Mutex<Prog>,
     pub state: Mutex<State>,
@@ -212,17 +297,32 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn ratio(&self) -> f64 {
+    pub fn progress(&self) -> (f64, bool) {
         let p = self.p.lock().unwrap();
         let denom = if self.kind == JobKind::Delete { p.items } else { self.sources.len() };
         let by_items = (p.items_done as f64 / denom.max(1) as f64).min(1.0);
         if matches!(self.kind, JobKind::Trash | JobKind::Delete | JobKind::Link) {
-            return by_items;
+            return (by_items, true);
+        }
+        if self.kind == JobKind::Extract {
+            if let Some(pct) = p.pct {
+                return (pct.clamp(0.0, 1.0), true);
+            }
+            if p.total > 0 {
+                return (((p.done as f64) / (p.total as f64)).clamp(0.0, 1.0), true);
+            }
+            // The extractor can't report a total (e.g. a compressed tarball): pulse the bar.
+            let x = (self.started.elapsed().as_secs_f64() * 0.45).fract();
+            let pulse = if x < 0.5 { x * 2.0 } else { (1.0 - x) * 2.0 };
+            return (pulse, false);
         }
         let by_bytes = if p.total > 0 { (p.done as f64 / p.total as f64).min(1.0) } else { 0.0 };
-        by_bytes.max(by_items)
+        (by_bytes.max(by_items), true)
     }
     pub fn speed(&self) -> f64 {
+        if self.kind == JobKind::Convert {
+            return 0.0; // progress is a fraction of the work, not bytes
+        }
         let dt = self.started.elapsed().as_secs_f64();
         if dt > 0.5 { self.p.lock().unwrap().done as f64 / dt } else { 0.0 }
     }
@@ -235,6 +335,8 @@ impl Job {
             JobKind::Link => "Linking",
             JobKind::Trash => "Trashing",
             JobKind::Delete => "Deleting",
+            JobKind::Extract => "Extracting",
+            JobKind::Convert => self.op.as_ref().map(|o| o.verb()).unwrap_or("Converting"),
         };
         format!("{verb} {what}")
     }
@@ -278,7 +380,20 @@ pub fn any_running() -> bool {
     JOBS.with(|j| !j.borrow().is_empty())
 }
 
+/// Ask every job to stop (used when Lunar is told to quit by a signal).
+pub fn cancel_all() {
+    JOBS.with(|j| j.borrow().iter().for_each(|job| job.cancel.cancel()));
+}
+
 pub fn start(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Arc<Job> {
+    start_with(win, kind, sources, dest, None)
+}
+
+pub fn start_convert(win: u64, op: crate::convert::Op, sources: Vec<PathBuf>) -> Arc<Job> {
+    start_with(win, JobKind::Convert, sources, None, Some(op))
+}
+
+fn start_with(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, op: Option<crate::convert::Op>) -> Arc<Job> {
     let job = Arc::new(Job {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         win,
@@ -286,6 +401,7 @@ pub fn start(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBu
         p: Mutex::new(Prog { items: sources.len(), ..Default::default() }),
         sources,
         dest,
+        op,
         cancel: gio::Cancellable::new(),
         state: Mutex::new(State::Running),
         started: Instant::now(),
@@ -395,6 +511,8 @@ fn work(job: Arc<Job>) {
             JobKind::Link => do_link(&job),
             JobKind::Trash => do_trash(&job),
             JobKind::Delete => do_delete(&job),
+            JobKind::Extract => do_extract(&job),
+            JobKind::Convert => do_convert(&job),
         }
     })();
     let st = match r {
@@ -416,6 +534,34 @@ fn work(job: Arc<Job>) {
         JOBS.with(|jobs| jobs.borrow_mut().retain(|x| x.id != j.id));
         (h.finish)(j);
     });
+}
+
+/// Run a conversion per file (or once for merge / combine), with per-run progress folded into the
+/// job's bar. A failure is recorded against that file and the rest carry on.
+fn do_convert(job: &Arc<Job>) -> Result<(), E> {
+    let Some(op) = job.op.clone() else { return Ok(()) };
+    let runs: Vec<Vec<PathBuf>> = if op.whole_batch() { vec![job.sources.clone()] } else { job.sources.iter().map(|s| vec![s.clone()]).collect() };
+    job.p.lock().unwrap().total = runs.len() as u64 * 1000;
+    for (i, srcs) in runs.iter().enumerate() {
+        let base = i as u64 * 1000;
+        let made = guard(job, &srcs[0], || {
+            let progress = |f: f64| {
+                job.p.lock().unwrap().done = base + (f * 1000.0) as u64;
+                tick(job);
+            };
+            crate::convert::run(&op, srcs, &job.cancel, &progress).map_err(|e| match e {
+                crate::convert::Err::Cancelled => E::Cancelled,
+                crate::convert::Err::Msg(m) => E::Msg(m),
+            })
+        })?;
+        let mut p = job.p.lock().unwrap();
+        p.done = base + 1000;
+        if let Some(d) = made {
+            p.results.extend(d.files);
+            p.notes.extend(d.note.map(|n| format!("{}: {n}", file_name(&srcs[0]))));
+        }
+    }
+    Ok(())
 }
 
 fn guard<T>(job: &Arc<Job>, src: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<Option<T>, E> {
@@ -639,6 +785,53 @@ fn do_delete(job: &Arc<Job>) -> Result<(), E> {
     Ok(())
 }
 
+fn do_extract(job: &Arc<Job>) -> Result<(), E> {
+    let dest = job.dest.clone().ok_or_else(|| E::Msg("No destination folder".into()))?;
+    for src in job.sources.clone() {
+        job.check()?;
+        let dest_existed = dest.exists();
+        job.p.lock().unwrap().current = file_name(&src);
+        tick(job);
+        let r = crate::archive::extract_with(&src, &dest, &job.cancel, |p| {
+            {
+                let mut prog = job.p.lock().unwrap();
+                if let Some(v) = p.pct {
+                    prog.pct = Some(v);
+                }
+                if let Some(v) = p.done {
+                    prog.done = v;
+                }
+                if let Some(v) = p.total {
+                    prog.total = v;
+                }
+            }
+            tick(job);
+        });
+        match r {
+            Ok(()) => {
+                let mut p = job.p.lock().unwrap();
+                p.items_done += 1;
+                p.results.push(dest.clone());
+            }
+            Err(crate::archive::ExtractError::Cancelled) => {
+                if !dest_existed {
+                    let _ = fs::remove_dir_all(&dest);
+                }
+                return Err(E::Cancelled);
+            }
+            Err(crate::archive::ExtractError::Message(m)) => {
+                if !dest_existed {
+                    let _ = fs::remove_dir_all(&dest);
+                }
+                let mut p = job.p.lock().unwrap();
+                p.items_done += 1;
+                p.errors.push(format!("{}: {m}", file_name(&src)));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn rm_tree(job: &Arc<Job>, path: &Path, count: bool) -> Result<(), E> {
     job.check()?;
     let st = fs::symlink_metadata(path)?;
@@ -743,6 +936,7 @@ mod tests {
         let s = |n: &str| split_ext(n);
         assert_eq!(s("a.txt"), ("a".into(), ".txt".into()));
         assert_eq!(s("a.tar.gz"), ("a".into(), ".tar.gz".into()));
+        assert_eq!(s("A.TAR.GZ"), ("A".into(), ".TAR.GZ".into()));
         assert_eq!(s(".bashrc"), (".bashrc".into(), "".into()));
         assert_eq!(s("noext"), ("noext".into(), "".into()));
     }
@@ -767,6 +961,74 @@ mod tests {
         assert!(rename(&t.p("c.txt"), "b.txt").is_err());
         assert!(rename(&t.p("c.txt"), "x/y").is_err());
         assert_eq!(rename(&t.p("c.txt"), "C.txt").unwrap(), t.p("C.txt"));
+    }
+
+    #[test]
+    fn rename_never_overwrites_a_case_variant() {
+        let t = Tmp::new();
+        let a = t.write("readme", "lower");
+        t.write("README", "upper");
+        let r = rename(&a, "README");
+        if same_file(&t.p("readme"), &t.p("README")) {
+            return; // case-insensitive filesystem: they're one file, nothing to protect
+        }
+        assert!(r.is_err());
+        assert_eq!((t.read("readme"), t.read("README")), ("lower".into(), "upper".into()));
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_existing() {
+        let t = Tmp::new();
+        let (a, b) = (t.write("a", "A"), t.write("b", "B"));
+        assert_eq!(rename_noreplace(&a, &b).unwrap_err().raw_os_error(), Some(libc::EEXIST));
+        assert_eq!((t.read("a"), t.read("b")), ("A".into(), "B".into()));
+    }
+
+    #[test]
+    fn bulk_rename_leaves_lookalike_temp_files_alone() {
+        let t = Tmp::new();
+        // Names the old staging scheme would have used (and overwritten).
+        for i in 0..3 {
+            t.write(&format!(".lunar-rename-{}-{i}", std::process::id()), "precious");
+        }
+        let (a, b) = (t.write("a", "A"), t.write("b", "B"));
+        bulk_rename(&[(a, "b".into()), (b, "a".into())]).unwrap();
+        assert_eq!((t.read("a"), t.read("b")), ("B".into(), "A".into()));
+        for i in 0..3 {
+            assert_eq!(t.read(&format!(".lunar-rename-{}-{i}", std::process::id())), "precious");
+        }
+        let left: Vec<_> = fs::read_dir(&t.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 5, "no staging files left behind: {left:?}");
+    }
+
+    #[test]
+    fn bulk_rename_rejects_case_variant_clash() {
+        let t = Tmp::new();
+        let a = t.write("readme", "lower");
+        t.write("README", "upper");
+        if same_file(&t.p("readme"), &t.p("README")) {
+            return;
+        }
+        assert!(bulk_rename(&[(a, "README".into())]).is_err());
+        assert_eq!((t.read("readme"), t.read("README")), ("lower".into(), "upper".into()));
+    }
+
+    #[test]
+    fn bulk_rename_rolls_back_when_a_step_fails() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        fs::create_dir(t.p("ro")).unwrap();
+        let c = t.write("ro/c", "C");
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let r = bulk_rename(&[(a, "z".into()), (c, "d".into())]);
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        if fs::metadata(t.p("ro")).map(|m| m.uid() == 0).unwrap_or(false) && r.is_ok() {
+            return; // running as root: permissions don't stop the rename
+        }
+        assert!(r.is_err());
+        assert_eq!((t.read("a"), t.read("ro/c")), ("A".into(), "C".into()));
+        let left: Vec<_> = fs::read_dir(&t.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
     }
 
     #[test]
@@ -814,7 +1076,7 @@ mod tests {
         assert!(t.p("src/a.txt").exists());
         assert_eq!(j.p.lock().unwrap().results, vec![t.p("dst/src")]);
         assert_eq!(j.p.lock().unwrap().total, 3);
-        assert_eq!(j.ratio(), 1.0);
+        assert_eq!(j.progress().0, 1.0);
     }
 
     #[test]
@@ -966,7 +1228,7 @@ mod tests {
         let j = run(JobKind::Delete, vec![t.p("d")], None);
         assert_eq!(j.state(), State::Done, "{:?}", errors(&j));
         assert!(!t.p("d").exists());
-        assert_eq!(j.ratio(), 1.0);
+        assert_eq!(j.progress().0, 1.0);
     }
 
     #[test]
@@ -1013,5 +1275,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extracts_an_archive_job() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::model::which("zip").is_none() || !["unzip", "bsdtar", "7z", "7zz"].iter().any(|p| crate::model::which(p).is_some()) {
+            return;
+        }
+        let t = Tmp::new();
+        t.write("in/hello.txt", "hi");
+        let zip = t.p("hello.zip");
+        let ok = std::process::Command::new("zip")
+            .arg("-q")
+            .arg(&zip)
+            .arg("hello.txt")
+            .current_dir(t.p("in"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "zip command failed");
+        answer(Choice::Cancel, false);
+        let out = t.p("out");
+        let j = run(JobKind::Extract, vec![zip], Some(out.clone()));
+        assert_eq!(j.state(), State::Done, "{:?}", errors(&j));
+        assert_eq!(t.read("out/hello.txt"), "hi");
+        assert_eq!(j.p.lock().unwrap().results, vec![out]);
+    }
+
+    #[test]
+    fn extract_progress_can_be_known_or_pulse() {
+        let job = Arc::new(Job {
+            id: 0,
+            win: 0,
+            kind: JobKind::Extract,
+            sources: vec![PathBuf::from("archive.zip")],
+            dest: None,
+            op: None,
+            cancel: gio::Cancellable::new(),
+            p: Mutex::new(Prog::default()),
+            state: Mutex::new(State::Running),
+            started: Instant::now() - Duration::from_millis(600),
+            last_tick: Mutex::new(Instant::now()),
+        });
+        let (ratio, known) = job.progress();
+        assert!(!known, "no total yet -> pulse");
+        assert!(ratio > 0.0 && ratio <= 1.0, "{ratio}");
+        job.p.lock().unwrap().pct = Some(0.42);
+        assert_eq!(job.progress(), (0.42, true));
+        job.p.lock().unwrap().pct = None;
+        job.p.lock().unwrap().total = 100;
+        job.p.lock().unwrap().done = 25;
+        assert_eq!(job.progress(), (0.25, true));
     }
 }

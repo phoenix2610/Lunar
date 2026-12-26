@@ -541,6 +541,7 @@ impl Win {
         match h {
             Hit::Mode(m) => self.set_mode(m, false),
             Hit::Link => self.toggle_link(),
+            Hit::Update => self.check_updates(),
             Hit::Job(id) => {
                 if let Some(j) = crate::fileops::jobs_for(self.id).into_iter().find(|j| j.id == id) {
                     j.cancel.cancel();
@@ -743,8 +744,21 @@ impl Win {
             self.side_menu(&h, ev);
             return glib::Propagation::Stop;
         }
+        if let Hit::Device(p) = &h {
+            match ev.button() {
+                2 => {
+                    self.activate_device(p, true);
+                    return glib::Propagation::Stop;
+                }
+                1 => {
+                    self.activate_device(p, false);
+                    return glib::Propagation::Stop;
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+        }
         let place = match &h {
-            Hit::Place(p) | Hit::Bookmark(p) | Hit::Device(p) | Hit::Net(p) => Some(p.clone()),
+            Hit::Place(p) | Hit::Bookmark(p) | Hit::Net(p) => Some(p.clone()),
             _ => None,
         };
         if ev.button() == 2 {
@@ -926,13 +940,23 @@ impl Win {
             }
             ("Left" | "KP_Left", _) => {}
             ("Return" | "KP_Enter", _) if (ctrl || shift) && place.is_some() => {
-                self.open_tab(place.as_deref(), false, None);
+                match &hit {
+                    Hit::Device(p) => self.activate_device(p, true),
+                    _ => self.open_tab(place.as_deref(), false, None),
+                }
             }
             ("Return" | "KP_Enter" | "Right" | "KP_Right" | "space", _) => {
                 // Enter opens and moves on to the files; Right / Space open but stay in the sidebar.
                 let stay = !enter;
                 match &hit {
                     Hit::Recent => self.open_recent(),
+                    Hit::Device(p) => {
+                        self.activate_device(p, false);
+                        if !stay {
+                            self.side_leave();
+                        }
+                        return true;
+                    }
                     Hit::Cloud(n) => {
                         let c = self.st().cloud.iter().find(|c| c.name == *n).cloned();
                         if let Some(c) = c {
@@ -1189,6 +1213,7 @@ impl Win {
             "F5" if shift => self.send_other(false),
             "F6" if shift => self.send_other(true),
             "F5" => self.refresh(false),
+            "F9" => self.check_updates(),
             "Menu" => self.item_menu(None),
             "F10" if shift => self.item_menu(None),
             "Tab" | "ISO_Left_Tab" if self.split_on.get() => self.focus_pane(1 - self.act.get()),

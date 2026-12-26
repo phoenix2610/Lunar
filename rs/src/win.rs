@@ -2,6 +2,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,8 +11,10 @@ use gtk::gdk;
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::gio;
 use gtk::glib;
+use gtk::pango;
 use gtk::prelude::*;
 
+use crate::archive;
 use crate::dialogs;
 use crate::draw::{self, Hl, Pic};
 use crate::fileops::{self as fo, Job, JobKind, State};
@@ -109,6 +112,7 @@ pub enum Hit {
     Open(PathBuf),
     Child(PathBuf),
     Hero(PathBuf),
+    Update,
 }
 
 #[derive(Clone, Debug)]
@@ -547,6 +551,8 @@ pub fn menu_item_ic(label: &str, icon: Ic, accel: Option<&str>, sensitive: bool,
     }
     let lab = gtk::Label::new(Some(label));
     lab.set_xalign(0.0);
+    lab.set_ellipsize(pango::EllipsizeMode::Middle);
+    lab.set_max_width_chars(30);
     bx.pack_start(&lab, true, true, 0);
     if let Some(a) = accel {
         let al = gtk::Label::new(Some(a));
@@ -1196,13 +1202,20 @@ impl Win {
             });
         }
         let keys: Vec<String> = env("LUNAR_SNAPSHOT_KEYS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
-        for (i, k) in keys.into_iter().enumerate() {
+        // Keys go out 250 ms apart; a "+N" token adds an N ms pause (for paced demos).
+        let mut at = 150u64;
+        for k in keys {
+            if let Some(ms) = k.strip_prefix('+').and_then(|v| v.parse::<u64>().ok()) {
+                at += ms;
+                continue;
+            }
             let ww = self.weak();
-            glib::timeout_add_local_once(Duration::from_millis(150 + 250 * i as u64), move || {
+            glib::timeout_add_local_once(Duration::from_millis(at), move || {
                 if let Some(w) = ww.upgrade() {
                     w.fake_key(&k);
                 }
             });
+            at += 250;
         }
         fn find_in(w: &Win, pat: &str) -> Option<usize> {
             let s = w.st();
@@ -1237,6 +1250,17 @@ impl Win {
         }
         if let Some(kb) = gw.display().default_seat().and_then(|s| s.keyboard()) {
             ev.set_device(Some(&kb));
+        }
+        // An open popup menu (the innermost submenu) takes keys first, like a real keyboard grab.
+        if let Some(m) = open_menu() {
+            unsafe {
+                let raw: *mut gdk::ffi::GdkEvent = ev.to_glib_none_mut().0;
+                let k = &mut (*raw).key;
+                glib::gobject_ffi::g_object_unref(k.window as *mut _);
+                k.window = m.window().map(|w| w.to_glib_full()).unwrap_or(std::ptr::null_mut());
+            }
+            m.event(&ev);
+            return;
         }
         match open_dialogs().pop() {
             Some(d) => {
@@ -1372,6 +1396,64 @@ impl Win {
             self.say(&format!("opened {name} in a new tab"), ACC);
             self.header.queue_draw();
         }
+    }
+
+    /// Open a device from the sidebar, mounting it first if necessary.
+    pub fn activate_device(self: &Rc<Self>, key: &Path, new_tab: bool) {
+        let dev = { self.st().devices.iter().find(|d| d.path.as_path() == key).cloned() };
+        let Some(dev) = dev else { return };
+        if dev.mounted {
+            if new_tab {
+                self.open_tab(Some(&dev.path), false, None);
+            } else {
+                self.navigate(&dev.path, true, None);
+            }
+            return;
+        }
+        let source = dev.source.clone();
+        let label = dev.label.clone();
+        self.say(&format!("mounting {label}…"), ACC);
+        let w = SendWeak(self.weak());
+        std::thread::spawn(move || {
+            let res = Command::new("udisksctl")
+                .args(["mount", "-b"])
+                .arg(&source)
+                .stdin(Stdio::null())
+                .output();
+            let (ok, err) = match res {
+                Ok(o) if o.status.success() => (true, String::new()),
+                Ok(o) => (false, String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            };
+            let target = if ok {
+                model::read_devices().into_iter().find(|d| d.mounted && d.source == source).map(|d| d.path)
+            } else {
+                None
+            };
+            glib::idle_add_once(move || {
+                let w = w;
+                if let Some(w) = w.0.upgrade() {
+                    if !ok {
+                        let msg = if err.is_empty() {
+                            format!("couldn't mount {label}")
+                        } else {
+                            format!("couldn't mount {label}: {err}")
+                        };
+                        w.say(&msg, RED);
+                        return;
+                    }
+                    w.load_places();
+                    if let Some(p) = target {
+                        if new_tab {
+                            w.open_tab(Some(&p), false, None);
+                        } else {
+                            w.navigate(&p, true, None);
+                        }
+                    }
+                    w.say(&format!("{label} mounted"), ACC);
+                }
+            });
+        });
     }
 
     pub fn switch_tab(self: &Rc<Self>, i: i64) {
@@ -2141,6 +2223,11 @@ impl Win {
             self.navigate(&entries[0].path.clone(), true, None);
             return;
         }
+        if entries.iter().all(|e| !e.is_dir && archive::is_archive(&e.path)) {
+            let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+            self.extract_archives(&paths, false);
+            return;
+        }
         let mut groups: Vec<(gio::AppInfo, Vec<PathBuf>)> = vec![];
         for e in entries.iter().filter(|e| !e.is_dir) {
             let apps = sys::ranked_apps(&model::mime_of(&e.path, false));
@@ -2441,6 +2528,68 @@ impl Win {
         job
     }
 
+    pub fn extract_archives(self: &Rc<Self>, paths: &[PathBuf], here: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut taken = HashSet::new();
+        for archive in paths {
+            let dest = if here {
+                parent(archive)
+            } else {
+                archive::unique_folder(archive, &mut taken)
+            };
+            self.run_job(JobKind::Extract, vec![archive.clone()], Some(dest));
+        }
+        let what = if paths.len() == 1 {
+            format!("“{}”", file_name(&paths[0]))
+        } else {
+            plural(paths.len(), "archive")
+        };
+        self.say(&format!("extracting {what}…"), ACC);
+    }
+
+    /// Start a conversion, first asking for anything it needs (the target size for Compress to a Size).
+    fn start_convert(&self, op: crate::convert::Op, sources: Vec<PathBuf>) {
+        let op = match op {
+            crate::convert::Op::Shrink(0) => {
+                let sizes: Vec<u64> = sources.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
+                match dialogs::ask_target_size(Some(&self.window), &sources, &sizes) {
+                    Some(bytes) => crate::convert::Op::Shrink(bytes),
+                    None => return,
+                }
+            }
+            op => op,
+        };
+        self.run_convert(op, sources);
+    }
+
+    pub fn run_convert(&self, op: crate::convert::Op, sources: Vec<PathBuf>) {
+        let job = fo::start_convert(self.id, op, sources);
+        let guard = self.app.hold();
+        HOLDS.with(|h| h.borrow_mut().insert(job.id, guard));
+        self.status.queue_draw();
+    }
+
+    /// "converted “a.md” → a.pdf", with the size change for compression.
+    fn convert_summary(job: &Job, results: &[PathBuf], what: &str) -> String {
+        let verb = job.op.as_ref().map(|o| o.done_verb()).unwrap_or("converted");
+        if results.is_empty() {
+            return format!("nothing to convert — {what} already in that format");
+        }
+        let names: Vec<String> = results.iter().take(2).map(|r| file_name(r)).collect();
+        let more = if results.len() > 2 { format!(" +{}", results.len() - 2) } else { String::new() };
+        let mut m = format!("{verb} {what} → {}{more}", names.join(", "));
+        if matches!(job.op, Some(crate::convert::Op::Compress(_) | crate::convert::Op::Shrink(_))) && results.len() == 1 && job.sources.len() == 1 {
+            let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let (a, b) = (size(&job.sources[0]), size(&results[0]));
+            if a > 0 {
+                m += &format!(" ({} → {}, −{:.0}%)", crate::model::hsize(a), crate::model::hsize(b), (1.0 - b as f64 / a as f64) * 100.0);
+            }
+        }
+        m
+    }
+
     pub fn job_done(self: &Rc<Self>, job: &Arc<Job>) {
         let p = job.p.lock().unwrap();
         let n = job.sources.len();
@@ -2450,6 +2599,12 @@ impl Win {
         } else if !p.errors.is_empty() {
             let more = if p.errors.len() > 1 { format!(" (+{} more)", p.errors.len() - 1) } else { String::new() };
             (format!("failed: {}{more}", p.errors[0]), RED)
+        } else if job.kind == JobKind::Convert {
+            match p.notes.first() {
+                // e.g. a size target that couldn't be reached: the result is still there, but say so.
+                Some(n) => (format!("{} — {n}", Self::convert_summary(job, &p.results, &what)), AMBER),
+                None => (Self::convert_summary(job, &p.results, &what), ACC),
+            }
         } else {
             let verb = match job.kind {
                 JobKind::Copy => "copied",
@@ -2457,6 +2612,8 @@ impl Win {
                 JobKind::Link => "linked",
                 JobKind::Trash => "moved to Trash",
                 JobKind::Delete => "deleted",
+                JobKind::Extract => "extracted",
+                JobKind::Convert => "converted",
             };
             (format!("{verb} {what}") + &job.dest.as_ref().map(|d| format!(" → {}", pretty(d))).unwrap_or_default(), ACC)
         };
@@ -2879,8 +3036,30 @@ impl Win {
         }
         match ev {
             Some(ev) => m.popup_at_pointer(Some(ev)),
-            None => m.popup_at_widget(self.cv(), gdk::Gravity::Center, gdk::Gravity::NorthWest, None),
+            // From the keyboard (Menu key, Shift+F10): open at the cursor row when it's on screen.
+            None => match (self.cursor_rect(), self.cv().window()) {
+                (Some(r), Some(win)) => m.popup_at_rect(&win, &r, gdk::Gravity::SouthWest, gdk::Gravity::NorthWest, None),
+                _ => m.popup_at_widget(self.cv(), gdk::Gravity::Center, gdk::Gravity::NorthWest, None),
+            },
         }
+    }
+
+    /// Where the keyboard cursor's item is drawn in the file view (a strip near the start of its
+    /// name), if it's visible.
+    fn cursor_rect(&self) -> Option<gdk::Rectangle> {
+        let s = self.s.try_borrow().ok()?;
+        let l = s.lay?;
+        let i = usize::try_from(s.t().cursor).ok()?;
+        if i >= s.t().view.len() {
+            return None;
+        }
+        let x = l.x0 + (i % l.cols) as f64 * (l.cw + l.gap);
+        let y = l.ay + l.pad + (i / l.cols) as f64 * l.rh - s.t().scroll;
+        let h = if l.cols == 1 { l.rh } else { l.ch };
+        if y + h < l.ay || y > l.ay + l.ah {
+            return None;
+        }
+        Some(gdk::Rectangle::new((x + 40.0) as i32, y as i32, 200, h as i32))
     }
 
     pub fn popup_under(&self, m: &gtk::Menu, rect: Rect, widget: Option<&gtk::Widget>) {
@@ -2934,6 +3113,18 @@ impl Win {
             sub.append(&menu_item("Other Application…", None, None, true, self.cb(move |w| w.choose_app(&f))));
             m.append(&sub_item("Open With", &sub));
         }
+        if !t.is_empty() && t.iter().all(|e| !e.is_dir && archive::is_archive(&e.path)) {
+            let p = paths.clone();
+            m.append(&menu_item("Extract Here", Some("package-x-generic"), None, true, self.cb(move |w| w.extract_archives(&p, true))));
+            let p = paths.clone();
+            let label = if t.len() == 1 {
+                let mut taken = HashSet::new();
+                format!("Extract to “{}/”", file_name(&archive::unique_folder(&one.path, &mut taken)))
+            } else {
+                "Extract Each to a Folder".into()
+            };
+            m.append(&menu_item(&label, Some("folder-download"), None, true, self.cb(move |w| w.extract_archives(&p, false))));
+        }
         if virt {
             let (p, n) = (parent(&one.path), one.name.clone());
             m.append(&menu_item("Open Containing Folder", Some("folder-open"), None, true, self.cb(move |w| w.navigate(&p, true, Some(&n)))));
@@ -2961,6 +3152,9 @@ impl Win {
                     sm.append(&it);
                 }
             }
+        }
+        if !virt || paths.iter().all(|p| p.exists()) {
+            self.convert_menus(&m, &paths);
         }
         if let Some(sub) = self.send_to_menu(&paths) {
             m.append(&sub_item("Send To", &sub));
@@ -3047,10 +3241,66 @@ impl Win {
         self.popup(&m, ev);
     }
 
+    /// "Convert To" and the PDF / video / image tools submenus, when the selection allows any.
+    fn convert_menus(self: &Rc<Self>, m: &gtk::Menu, paths: &[PathBuf]) {
+        let menus = crate::convert::menus(paths);
+        let fill = |rows: Vec<crate::convert::Row>| {
+            let sub = ctx_menu();
+            for row in rows {
+                match row {
+                    None => sub.append(&gtk::SeparatorMenuItem::new()),
+                    Some((label, op)) => {
+                        let p = paths.to_vec();
+                        sub.append(&menu_item(&label, None, None, true, self.cb(move |w| w.start_convert(op.clone(), p.clone()))));
+                    }
+                }
+            }
+            sub
+        };
+        if !menus.convert.is_empty() {
+            m.append(&sub_item("Convert To", &fill(menus.convert)));
+        }
+        if let Some((title, rows)) = menus.tools {
+            m.append(&sub_item(title, &fill(rows)));
+        }
+    }
+
     pub fn side_menu(self: &Rc<Self>, hit: &Hit, ev: &gdk::EventButton) {
         let m = ctx_menu();
         match hit {
-            Hit::Place(p) | Hit::Bookmark(p) | Hit::Device(p) | Hit::Net(p) => {
+            Hit::Device(p) => {
+                let mounted = self.st().devices.iter().find(|d| d.path.as_path() == p.as_path()).is_some_and(|d| d.mounted);
+                let v = p.clone();
+                m.append(&menu_item(
+                    if mounted { "Open" } else { "Mount" },
+                    Some(if mounted { "folder-open" } else { "drive-harddisk" }),
+                    None,
+                    true,
+                    self.cb(move |w| w.activate_device(&v, false)),
+                ));
+                let v = p.clone();
+                m.append(&menu_item(
+                    if mounted { "Open in New Tab" } else { "Mount in New Tab" },
+                    Some("tab-new"),
+                    None,
+                    true,
+                    self.cb(move |w| w.activate_device(&v, true)),
+                ));
+                if mounted {
+                    let v = p.clone();
+                    m.append(&menu_item("Open in Terminal", Some("utilities-terminal"), None, true, self.cb(move |w| w.term_cd(Some(&v)))));
+                    let v = p.clone();
+                    m.append(&menu_item("Open in New Window", Some("window-new"), None, true, self.cb(move |w| { crate::app::new_window(&w.app, v.clone(), None, None); })));
+                    if p.starts_with("/run/media/") {
+                        let v = p.clone();
+                        m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
+                    }
+                    m.append(&gtk::SeparatorMenuItem::new());
+                    let v = p.clone();
+                    m.append(&menu_item("Properties…", Some("document-properties"), None, true, self.cb(move |w| w.props(vec![v.clone()]))));
+                }
+            }
+            Hit::Place(p) | Hit::Bookmark(p) | Hit::Net(p) => {
                 let v = p.clone();
                 m.append(&menu_item("Open", Some("folder-open"), None, true, self.cb(move |w| w.navigate(&v, true, None))));
                 let v = p.clone();
@@ -3062,10 +3312,6 @@ impl Win {
                 if matches!(hit, Hit::Bookmark(_)) {
                     let v = p.clone();
                     m.append(&menu_item("Unpin from Sidebar", Some("list-remove"), None, true, self.cb(move |w| w.remove_bookmark(&v))));
-                }
-                if matches!(hit, Hit::Device(_)) && p.starts_with("/run/media/") {
-                    let v = p.clone();
-                    m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
                 }
                 m.append(&gtk::SeparatorMenuItem::new());
                 let v = p.clone();
@@ -3165,6 +3411,8 @@ impl Win {
         m.append(&menu_item("Open in New Window", Some("window-new"), Some("Ctrl+N"), true, self.cb(|w| w.new_window_here())));
         m.append(&gtk::SeparatorMenuItem::new());
         m.append(&menu_item("Properties…", Some("document-properties"), Some("Alt+Enter"), true, self.cb(|w| w.op_properties())));
+        m.append(&gtk::SeparatorMenuItem::new());
+        m.append(&menu_item("Check for Updates…", Some("software-update-available"), Some("F9"), true, self.cb(|w| w.check_updates())));
         m
     }
 
@@ -3211,7 +3459,7 @@ impl Win {
             }
             for d in devices {
                 let p = d.path.clone();
-                m.append(&menu_item(&d.label, Some("drive-harddisk"), None, true, self.cb(move |w| w.navigate(&p, true, None))));
+                m.append(&menu_item(&d.label, Some("drive-harddisk"), None, true, self.cb(move |w| w.activate_device(&p, false))));
             }
             return m;
         };
@@ -3259,6 +3507,20 @@ impl Win {
             "split" => self.toggle_split(),
             _ => {}
         }
+    }
+
+    pub fn check_updates(self: &Rc<Self>) {
+        let dir = self.st().t().cwd.clone();
+        if crate::update::check_for_updates(Some(&self.window)) {
+            match crate::update::restart(&dir) {
+                Ok(()) => self.app.quit(),
+                Err(e) => self.say(&e, RED),
+            }
+        }
+    }
+
+    pub fn refresh_update_icon(&self) {
+        self.status.queue_draw();
     }
 
     pub fn edit_location(&self) {
@@ -3469,6 +3731,26 @@ pub fn install_job_handlers(app: &gtk::Application) {
             answer(dialogs::ask_delete(w.as_ref().map(|w| &w.window), paths, why));
         }),
     });
+}
+
+/// The innermost visible popup menu (a submenu when one is open), for scripted keys.
+fn open_menu() -> Option<gtk::Menu> {
+    let depth = |m: &gtk::Menu| {
+        let mut d = 0;
+        let mut at = m.attach_widget();
+        while let Some(a) = at {
+            d += 1;
+            at = a.parent().and_then(|p| p.downcast::<gtk::Menu>().ok()).and_then(|pm| pm.attach_widget());
+        }
+        d
+    };
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .filter(|w| w.is_visible() && w.window_type() == gtk::WindowType::Popup)
+        .filter_map(|w| w.child().and_then(|c| c.downcast::<gtk::Menu>().ok()))
+        .filter(|m| m.is_visible())
+        .max_by_key(depth)
 }
 
 fn open_dialogs() -> Vec<gtk::Window> {

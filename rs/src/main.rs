@@ -1,4 +1,6 @@
 mod app;
+mod archive;
+mod convert;
 mod iconic;
 mod dialogs;
 mod draw;
@@ -10,6 +12,7 @@ mod paint;
 mod sys;
 mod term;
 mod theme;
+mod update;
 mod win;
 
 use std::cell::Cell;
