@@ -576,6 +576,7 @@ pub fn win_by_id(id: u64) -> Option<Rc<Win>> {
 
 pub enum Ic<'a> {
     No,
+    Blank,
     Name(&'a str),
     G(Option<gio::Icon>),
 }
@@ -584,20 +585,22 @@ pub fn menu_item_ic(label: &str, icon: Ic, accel: Option<&str>, sensitive: bool,
     let mi = gtk::MenuItem::new();
     let bx = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     let img = match icon {
-        Ic::Name(n) => Some(gtk::Image::from_icon_name(Some(n), gtk::IconSize::Menu)),
-        Ic::G(Some(g)) => Some(gtk::Image::from_gicon(&g, gtk::IconSize::Menu)),
-        _ => None,
+        Ic::Name(n) => Some(Ok(gtk::Image::from_icon_name(Some(n), gtk::IconSize::Menu))),
+        Ic::G(Some(g)) => Some(Ok(gtk::Image::from_gicon(&g, gtk::IconSize::Menu))),
+        Ic::G(None) | Ic::Blank => Some(Err(())),
+        Ic::No => None,
     };
     match img {
-        Some(i) => {
+        Some(Ok(i)) => {
             i.set_pixel_size(16);
             bx.pack_start(&i, false, false, 0);
         }
-        None => {
+        Some(Err(())) => {
             let sp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             sp.set_size_request(16, 1);
             bx.pack_start(&sp, false, false, 0);
         }
+        None => {}
     }
     let lab = gtk::Label::new(Some(label));
     lab.set_xalign(0.0);
@@ -632,9 +635,14 @@ fn dead_item(label: &str) -> gtk::MenuItem {
     menu_item_ic(label, Ic::No, None, false, None)
 }
 
+fn check_item(label: &str, checked: bool, accel: Option<&str>, sensitive: bool, cb: Box<dyn Fn()>) -> gtk::MenuItem {
+    menu_item_ic(label, if checked { Ic::Name(TICK) } else { Ic::Blank }, accel, sensitive, Some(cb))
+}
+
 pub fn ctx_menu() -> gtk::Menu {
     let m = gtk::Menu::new();
     m.style_context().add_class("context-menu");
+    m.set_reserve_toggle_size(false);
     m
 }
 
@@ -3466,7 +3474,7 @@ impl Win {
         let cur = self.st().mode();
         for mo in Mode::ALL {
             let accel = format!("Ctrl+{}", mo.index() + 1);
-            view.append(&menu_item(mo.name(), (cur == mo).then_some(TICK), Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
+            view.append(&check_item(mo.name(), cur == mo, Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
         }
         m.append(&sub_item("View", &view));
         m.append(&sub_item("Sort By", &self.sort_menu()));
@@ -3601,18 +3609,18 @@ impl Win {
             (s.t().sort_key, s.t().sort_rev)
         };
         for (key, lab) in [(SortKey::Name, "Name"), (SortKey::Mtime, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size")] {
-            m.append(&menu_item(lab, (k == key).then_some(TICK), None, true, self.cb(move |w| {
+            m.append(&check_item(lab, k == key, None, true, self.cb(move |w| {
                 if w.st().t().sort_key != key {
                     w.set_sort(key, None);
                 }
             })));
         }
         m.append(&gtk::SeparatorMenuItem::new());
-        m.append(&menu_item("Ascending", (!rev).then_some(TICK), None, true, self.cb(|w| {
+        m.append(&check_item("Ascending", !rev, None, true, self.cb(|w| {
             let k = w.st().t().sort_key;
             w.set_sort(k, Some(false));
         })));
-        m.append(&menu_item("Descending", rev.then_some(TICK), None, true, self.cb(|w| {
+        m.append(&check_item("Descending", rev, None, true, self.cb(|w| {
             let k = w.st().t().sort_key;
             w.set_sort(k, Some(true));
         })));
@@ -3627,16 +3635,16 @@ impl Win {
         };
         for mo in Mode::ALL {
             let accel = format!("Ctrl+{}", mo.index() + 1);
-            m.append(&menu_item(mo.name(), (cur == mo).then_some(TICK), Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
+            m.append(&check_item(mo.name(), cur == mo, Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
         }
         if cfg_get(|c| c.views.iter().any(|(k, _)| *k == key)) {
             m.append(&menu_item(&format!("Automatic ({})", auto.name()), None, None, true, self.cb(move |w| w.set_mode(auto, false))));
         }
         m.append(&gtk::SeparatorMenuItem::new());
-        m.append(&menu_item("Details Pane", cfg_get(|c| c.details).then_some(TICK), Some("Alt+P"), true, self.cb(|w| w.toggle_details())));
-        m.append(&menu_item("Terminal", self.term.panel.is_visible().then_some(TICK), Some("F12"), true, self.cb(|w| w.toggle_term())));
-        m.append(&menu_item("Split View", self.split_on.get().then_some(TICK), Some("Ctrl+\\"), true, self.cb(|w| w.toggle_split())));
-        m.append(&menu_item("Hidden Files", cfg_get(|c| c.hidden).then_some(TICK), Some("Ctrl+H"), true, self.cb(|w| w.toggle_hidden())));
+        m.append(&check_item("Details Pane", cfg_get(|c| c.details), Some("Alt+P"), true, self.cb(|w| w.toggle_details())));
+        m.append(&check_item("Terminal", self.term.panel.is_visible(), Some("F12"), true, self.cb(|w| w.toggle_term())));
+        m.append(&check_item("Split View", self.split_on.get(), Some("Ctrl+\\"), true, self.cb(|w| w.toggle_split())));
+        m.append(&check_item("Hidden Files", cfg_get(|c| c.hidden), Some("Ctrl+H"), true, self.cb(|w| w.toggle_hidden())));
         m
     }
 
