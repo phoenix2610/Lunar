@@ -1,5 +1,6 @@
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::gdk;
@@ -20,6 +21,225 @@ fn dy_of(ev: &gdk::EventScroll) -> f64 {
         gdk::ScrollDirection::Down => 1.0,
         _ => 0.0,
     }
+}
+
+struct ActiveDrag {
+    paths: Vec<PathBuf>,
+}
+
+thread_local! {
+    static ACTIVE_DRAG: RefCell<Option<ActiveDrag>> = const { RefCell::new(None) };
+}
+
+#[derive(Clone, Debug)]
+struct DropTarget {
+    dest: Option<PathBuf>,
+    trash: bool,
+    hit: Hit,
+    rect: Rect,
+}
+
+fn trash_dir() -> PathBuf {
+    glib::user_data_dir().join("Trash").join("files")
+}
+
+fn source_paths() -> Option<Vec<PathBuf>> {
+    ACTIVE_DRAG.with(|d| d.borrow().as_ref().map(|a| a.paths.clone()))
+}
+
+fn dest_rule_ok(dest: &Path, paths: &[PathBuf]) -> bool {
+    if paths.iter().all(|p| parent(p).as_path() == dest) {
+        return false;
+    }
+    !paths.iter().any(|p| p.as_path() == dest || (p.is_dir() && dest.starts_with(p)))
+}
+
+fn dest_ok(dest: &Path) -> bool {
+    dest.is_dir() && source_paths().map_or(true, |paths| paths.is_empty() || dest_rule_ok(dest, &paths))
+}
+
+fn side_drop_target(w: &Win, x: f64, y: f64) -> Option<DropTarget> {
+    let hit = w.side.hit(x, y)?;
+    let rect = w.side.st.borrow().hit_box?;
+    match &hit {
+        Hit::Place(p) if p.as_path() == trash_dir().as_path() => Some(DropTarget { dest: None, trash: true, hit, rect }),
+        Hit::Place(p) | Hit::Bookmark(p) => {
+            if dest_ok(p) {
+                Some(DropTarget { dest: Some(p.clone()), trash: false, hit: hit.clone(), rect })
+            } else {
+                None
+            }
+        }
+        Hit::Device(p) => {
+            let mounted = w.st().devices.iter().any(|d| d.path == *p && d.mounted);
+            if mounted && dest_ok(p) {
+                Some(DropTarget { dest: Some(p.clone()), trash: false, hit: hit.clone(), rect })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn header_drop_target(w: &Win, x: f64, y: f64) -> Option<DropTarget> {
+    let hit = w.header.hit(x, y)?;
+    let rect = w.header.st.borrow().hit_box?;
+    let dest = match &hit {
+        Hit::Tab(i) => {
+            let s = w.st();
+            let t = s.tabs.get(*i)?;
+            if t.virt.is_some() || !t.cwd.is_dir() {
+                return None;
+            }
+            t.cwd.clone()
+        }
+        Hit::Crumb(p) => {
+            if !dest_ok(p) {
+                return None;
+            }
+            p.clone()
+        }
+        _ => return None,
+    };
+    Some(DropTarget { dest: Some(dest), trash: false, hit, rect })
+}
+
+fn canvas_target_rect(s: &S, row: Option<usize>, x: f64, y: f64) -> Rect {
+    let Some(l) = s.lay else { return (x - 22.0, y - 22.0, 44.0, 44.0) };
+    if let Some(i) = row {
+        if l.mode == Mode::Details {
+            (l.x0, l.ay + i as f64 * l.rh - s.t().scroll + 1.0, l.cw, (l.rh - 2.0).max(1.0))
+        } else {
+            let cols = l.cols.max(1);
+            let r = i / cols;
+            let c = i % cols;
+            let hh = if l.mode == Mode::Icons { l.ch } else { l.bx };
+            (l.x0 + c as f64 * (l.cw + l.gap), l.pad + r as f64 * l.rh - s.t().scroll, l.cw, hh)
+        }
+    } else {
+        (x - 22.0, y - 22.0, 44.0, 44.0)
+    }
+}
+
+fn drop_target(w: &Rc<Win>, area: FxArea, x: f64, y: f64) -> Option<DropTarget> {
+    match area {
+        FxArea::Side => side_drop_target(w, x, y),
+        FxArea::Header => header_drop_target(w, x, y),
+        FxArea::Canvas(k) => w.with_pane(k, || {
+            let (row, dest) = w.drop_dir(x, y);
+            let dest = dest?;
+            if !dest_ok(&dest) {
+                return None;
+            }
+            let s = w.st();
+            Some(DropTarget {
+                dest: Some(dest),
+                trash: false,
+                hit: row.map(Hit::Row).unwrap_or(Hit::Blank),
+                rect: canvas_target_rect(&s, row, x, y),
+            })
+        }).flatten(),
+    }
+}
+
+fn internal_drag(ctx: &gdk::DragContext) -> bool {
+    ACTIVE_DRAG.with(|d| d.borrow().is_some()) || ctx.drag_get_source_widget().is_some()
+}
+
+fn drop_action(ctx: &gdk::DragContext, target: Option<&DropTarget>) -> gdk::DragAction {
+    let Some(t) = target else { return gdk::DragAction::empty() };
+    if t.trash {
+        return gdk::DragAction::MOVE;
+    }
+    let st = gtk::current_event_state().unwrap_or_else(gdk::ModifierType::empty);
+    let ctrl = st.contains(gdk::ModifierType::CONTROL_MASK);
+    let shift = st.contains(gdk::ModifierType::SHIFT_MASK);
+    if ctrl && shift {
+        gdk::DragAction::LINK
+    } else if ctrl {
+        gdk::DragAction::COPY
+    } else if internal_drag(ctx) || shift {
+        gdk::DragAction::MOVE
+    } else {
+        gdk::DragAction::COPY
+    }
+}
+
+fn action_col(act: gdk::DragAction, trash: bool) -> Col {
+    if trash {
+        AMBER
+    } else if act == gdk::DragAction::LINK {
+        TEAL
+    } else if act == gdk::DragAction::COPY {
+        SKY
+    } else {
+        ACC
+    }
+}
+
+fn fx_drag_motion(w: &Rc<Win>, area: FxArea, ctx: &gdk::DragContext, x: f64, y: f64, time: u32) -> bool {
+    let target = drop_target(w, area, x, y);
+    let act = drop_action(ctx, target.as_ref());
+    if let Some(t) = &target {
+        let active_tab = matches!(&t.hit, Hit::Tab(i) if *i == w.st().tab);
+        if !matches!(t.hit, Hit::Blank) && !active_tab {
+            w.set_fx_hover(area, t.hit.clone(), t.rect, action_col(act, t.trash));
+        } else {
+            w.clear_fx_hover(Some(area));
+        }
+        ctx.drag_status(act, time);
+    } else {
+        w.clear_fx_hover(Some(area));
+        ctx.drag_status(gdk::DragAction::empty(), time);
+    }
+    true
+}
+
+fn fx_drag_leave(w: &Rc<Win>, area: FxArea) {
+    w.clear_fx_hover(Some(area));
+}
+
+fn fx_drag_received(w: &Rc<Win>, area: FxArea, ctx: &gdk::DragContext, x: f64, y: f64, data: &gtk::SelectionData) -> bool {
+    let Some(t) = drop_target(w, area, x, y) else {
+        w.clear_fx_hover(Some(area));
+        return false;
+    };
+    let mut act = ctx.selected_action();
+    if act.is_empty() {
+        act = drop_action(ctx, Some(&t));
+    }
+    let mut paths: Vec<PathBuf> = data.uris().iter().filter_map(|u| gio::File::for_uri(u).path()).collect();
+    w.clear_fx_hover(Some(area));
+    if paths.is_empty() {
+        return false;
+    }
+    let (kind, dest, col) = if t.trash {
+        (crate::fileops::JobKind::Trash, None, AMBER)
+    } else {
+        let Some(dest) = t.dest.clone() else { return false };
+        paths.retain(|p| {
+            parent(p).as_path() != dest.as_path()
+                && p.as_path() != dest.as_path()
+                && !(p.is_dir() && dest.starts_with(p))
+        });
+        if paths.is_empty() {
+            return false;
+        }
+        let kind = if act == gdk::DragAction::LINK {
+            crate::fileops::JobKind::Link
+        } else if act == gdk::DragAction::MOVE {
+            crate::fileops::JobKind::Move
+        } else {
+            crate::fileops::JobKind::Copy
+        };
+        (kind, Some(dest), action_col(act, false))
+    };
+    w.run_job(kind, paths, dest);
+    if !matches!(t.hit, Hit::Blank) {
+        w.pulse_fx(area, t.rect, col);
+    }
+    true
 }
 
 pub fn connect(w: &Rc<Win>) {
@@ -157,6 +377,32 @@ pub fn connect(w: &Rc<Win>) {
         w.preview.da.connect_scroll_event(move |_, ev| with!(weak, w, w.preview_scroll(ev), glib::Propagation::Proceed));
     }
 
+    for (da, area) in [(w.side.da.clone(), FxArea::Side), (w.header.da.clone(), FxArea::Header)] {
+        {
+            let weak = weak.clone();
+            da.connect_drag_motion(move |_, ctx, x, y, time| {
+                let Some(w) = weak.upgrade() else { return false };
+                fx_drag_motion(&w, area, ctx, x as f64, y as f64, time)
+            });
+        }
+        {
+            let weak = weak.clone();
+            da.connect_drag_leave(move |_, _, _| {
+                if let Some(w) = weak.upgrade() {
+                    fx_drag_leave(&w, area);
+                }
+            });
+        }
+        {
+            let weak = weak.clone();
+            da.connect_drag_data_received(move |_, ctx, x, y, data, _info, _t| {
+                if let Some(w) = weak.upgrade() {
+                    fx_drag_received(&w, area, ctx, x as f64, y as f64, data);
+                }
+            });
+        }
+    }
+
     for k in 0..2 {
         let c = w.canvases[k].clone();
         {
@@ -164,7 +410,7 @@ pub fn connect(w: &Rc<Win>) {
             c.connect_draw(move |da, cr| {
                 if let Some(w) = weak.upgrade() {
                     let quiet = w.split_on.get() && w.act.get() != k;
-                    w.with_pane(k, || w.draw_files(da, cr, quiet));
+                    w.with_pane(k, || w.draw_files(da, cr, quiet, k));
                 }
                 glib::Propagation::Proceed
             });
@@ -230,15 +476,22 @@ pub fn connect(w: &Rc<Win>) {
             c.connect_drag_begin(move |_, ctx| {
                 if let Some(w) = weak.upgrade() {
                     let t = w.st().targets();
-                    let icon = if t.len() == 1 && t[0].is_dir {
-                        "folder"
-                    } else if t.len() > 1 {
-                        "edit-copy"
+                    let paths: Vec<PathBuf> = t.iter().map(|e| e.path.clone()).collect();
+                    *w.drag_paths.borrow_mut() = paths.clone();
+                    ACTIVE_DRAG.with(|d| *d.borrow_mut() = Some(ActiveDrag { paths: paths.clone() }));
+                    w.begin_drag_fx(k, paths);
+                    if let Some(surface) = crate::paint::drag_card(&t) {
+                        ctx.drag_set_icon_surface(&surface);
                     } else {
-                        "text-x-generic"
-                    };
-                    ctx.drag_set_icon_name(icon, 0, 0);
-                    *w.drag_paths.borrow_mut() = t.iter().map(|e| e.path.clone()).collect();
+                        let icon = if t.len() == 1 && t[0].is_dir {
+                            "folder"
+                        } else if t.len() > 1 {
+                            "edit-copy"
+                        } else {
+                            "text-x-generic"
+                        };
+                        ctx.drag_set_icon_name(icon, 0, 0);
+                    }
                 }
             });
         }
@@ -259,47 +512,25 @@ pub fn connect(w: &Rc<Win>) {
         }
         {
             let weak = weak.clone();
-            c.connect_drag_motion(move |c, ctx, x, y, time| {
-                let Some(w) = weak.upgrade() else { return false };
-                w.with_pane(k, || {
-                    let (row, dest) = w.drop_dir(x as f64, y as f64);
-                    let internal = ctx.drag_get_source_widget().map(|s| s == *c.upcast_ref::<gtk::Widget>()).unwrap_or(false);
-                    if dest.is_none() || (internal && row.is_none()) {
-                        ctx.drag_status(gdk::DragAction::empty(), time);
-                    } else {
-                        let st = gtk::current_event_state().unwrap_or(gdk::ModifierType::empty());
-                        let ctrl = st.contains(gdk::ModifierType::CONTROL_MASK);
-                        let shift = st.contains(gdk::ModifierType::SHIFT_MASK);
-                        let act = if ctrl && shift {
-                            gdk::DragAction::LINK
-                        } else if ctrl {
-                            gdk::DragAction::COPY
-                        } else if shift || internal {
-                            gdk::DragAction::MOVE
-                        } else {
-                            gdk::DragAction::COPY
-                        };
-                        ctx.drag_status(act, time);
-                    }
-                    let changed = {
-                        let mut s = w.st();
-                        let ch = s.drop_row != row;
-                        s.drop_row = row;
-                        ch
-                    };
-                    if changed {
-                        c.queue_draw();
-                    }
-                });
-                true
+            c.connect_drag_end(move |_, _ctx| {
+                if let Some(w) = weak.upgrade() {
+                    w.end_drag_fx();
+                }
+                ACTIVE_DRAG.with(|d| *d.borrow_mut() = None);
             });
         }
         {
             let weak = weak.clone();
-            c.connect_drag_leave(move |c, _, _| {
+            c.connect_drag_motion(move |_, ctx, x, y, time| {
+                let Some(w) = weak.upgrade() else { return false };
+                fx_drag_motion(&w, FxArea::Canvas(k), ctx, x as f64, y as f64, time)
+            });
+        }
+        {
+            let weak = weak.clone();
+            c.connect_drag_leave(move |_, _, _| {
                 if let Some(w) = weak.upgrade() {
-                    w.with_pane(k, || w.st().drop_row = None);
-                    c.queue_draw();
+                    fx_drag_leave(&w, FxArea::Canvas(k));
                 }
             });
         }
@@ -307,27 +538,7 @@ pub fn connect(w: &Rc<Win>) {
             let weak = weak.clone();
             c.connect_drag_data_received(move |_, ctx, x, y, data, _info, _t| {
                 let Some(w) = weak.upgrade() else { return };
-                let dest = w
-                    .with_pane(k, || {
-                        let (_row, dest) = w.drop_dir(x as f64, y as f64);
-                        w.st().drop_row = None;
-                        dest
-                    })
-                    .flatten();
-                let Some(dest) = dest else { return };
-                let paths: Vec<PathBuf> = data.uris().iter().filter_map(|u| gio::File::for_uri(u).path()).filter(|p| parent(p) != dest).collect();
-                if paths.is_empty() {
-                    return;
-                }
-                let act = ctx.selected_action();
-                let kind = if act == gdk::DragAction::MOVE {
-                    crate::fileops::JobKind::Move
-                } else if act == gdk::DragAction::LINK {
-                    crate::fileops::JobKind::Link
-                } else {
-                    crate::fileops::JobKind::Copy
-                };
-                w.run_job(kind, paths, Some(dest));
+                fx_drag_received(&w, FxArea::Canvas(k), ctx, x as f64, y as f64, data);
             });
         }
 
@@ -1235,5 +1446,49 @@ impl Win {
         }
         let _ = cfg_get(|c| c.hidden);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> Tmp {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let d = std::env::temp_dir().join(format!("lunar-drag-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&d).unwrap();
+            Tmp(d)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn rejects_dropping_items_back_into_their_folder() {
+        let t = Tmp::new();
+        let src = vec![t.0.join("a.txt"), t.0.join("b.txt")];
+        assert!(!dest_rule_ok(&t.0, &src));
+        let sub = t.0.join("sub");
+        assert!(dest_rule_ok(&sub, &src));
+    }
+
+    #[test]
+    fn rejects_dropping_a_folder_into_itself() {
+        let t = Tmp::new();
+        let folder = t.0.join("folder");
+        let child = folder.join("child");
+        let other = t.0.join("other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!dest_rule_ok(&folder, &[folder.clone()]));
+        assert!(!dest_rule_ok(&child, &[folder.clone()]));
+        assert!(!dest_rule_ok(&t.0, &[folder.clone()]));
+        assert!(dest_rule_ok(&other, &[folder]));
     }
 }

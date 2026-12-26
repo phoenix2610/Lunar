@@ -112,13 +112,52 @@ pub const SX_TYPE: Col = YELLOW_;
 pub const SX_OP: Col = SKY;
 pub const SX_TXT: Col = Col(0xcdd6f4);
 
-pub fn paint_glass(cr: &gtk::cairo::Context) {
+fn paint_glass_layers(cr: &gtk::cairo::Context) {
     let _ = cr.set_operator(gtk::cairo::Operator::Source);
     crate::draw::setc(cr, GLASS, crate::sys::cfg_get(|c| c.glass));
     let _ = cr.paint();
     let _ = cr.set_operator(gtk::cairo::Operator::Over);
     crate::draw::setc(cr, WASH, 0.035);
     let _ = cr.paint();
+}
+
+pub fn paint_glass(cr: &gtk::cairo::Context) {
+    paint_glass_layers(cr);
+}
+
+pub fn paint_glass_rrect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let _ = cr.save();
+    crate::draw::rrect(cr, x, y, w, h, r);
+    let _ = cr.clip();
+    paint_glass_layers(cr);
+    let _ = cr.restore();
+}
+
+pub fn reduced_motion() -> bool {
+    use gtk::prelude::GtkSettingsExt;
+    gtk::Settings::default().is_some_and(|s| !s.is_gtk_enable_animations())
+}
+
+/// cubic-bezier(0.23, 1, 0.32, 1) — strong ease-out for UI motion.
+pub fn ease_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    let bez = |a: f64, b: f64, u: f64| {
+        let v = 1.0 - u;
+        3.0 * v * v * u * a + 3.0 * v * u * u * b + u * u * u
+    };
+    let (mut lo, mut hi, mut u) = (0.0, 1.0, t);
+    for _ in 0..12 {
+        if bez(0.23, 0.32, u) < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    bez(1.0, 1.0, u)
 }
 
 const CSS_TPL: &str = r#"

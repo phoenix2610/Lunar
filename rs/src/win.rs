@@ -455,6 +455,54 @@ pub enum PaneKind {
     Status,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FxArea {
+    Side,
+    Header,
+    Canvas(usize),
+}
+
+pub const FX_HOVER_DUR: f64 = 0.16;
+pub const FX_DROP_DUR: f64 = 0.24;
+pub const TAB_DWELL_DUR: f64 = 0.50;
+
+#[derive(Clone, Debug)]
+pub struct TabDwell {
+    pub tab: usize,
+    pub start: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct FxHover {
+    pub area: FxArea,
+    pub hit: Hit,
+    pub rect: Rect,
+    pub col: Col,
+    pub since: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct FxPulse {
+    pub area: FxArea,
+    pub rect: Rect,
+    pub col: Col,
+    pub since: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct DragSrcFx {
+    pub pane: usize,
+    pub paths: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct Fx {
+    pub hover: Option<FxHover>,
+    pub pulse: Option<FxPulse>,
+    pub src: Option<DragSrcFx>,
+    pub dwell: Option<TabDwell>,
+}
+
 pub struct Pane {
     pub da: gtk::DrawingArea,
     pub st: RefCell<PaneSt>,
@@ -488,6 +536,8 @@ pub struct Win {
     pub status: Rc<Pane>,
     pub canvases: [gtk::DrawingArea; 2],
     pub caps: [gtk::DrawingArea; 2],
+    pub fx: RefCell<Fx>,
+    fx_timer: RefCell<Option<glib::SourceId>>,
     pub hsplit: gtk::Paned,
     pub act: Cell<usize>,
     pub split_on: Cell<bool>,
@@ -526,6 +576,7 @@ pub fn win_by_id(id: u64) -> Option<Rc<Win>> {
 
 pub enum Ic<'a> {
     No,
+    Blank,
     Name(&'a str),
     G(Option<gio::Icon>),
 }
@@ -534,20 +585,22 @@ pub fn menu_item_ic(label: &str, icon: Ic, accel: Option<&str>, sensitive: bool,
     let mi = gtk::MenuItem::new();
     let bx = gtk::Box::new(gtk::Orientation::Horizontal, 9);
     let img = match icon {
-        Ic::Name(n) => Some(gtk::Image::from_icon_name(Some(n), gtk::IconSize::Menu)),
-        Ic::G(Some(g)) => Some(gtk::Image::from_gicon(&g, gtk::IconSize::Menu)),
-        _ => None,
+        Ic::Name(n) => Some(Ok(gtk::Image::from_icon_name(Some(n), gtk::IconSize::Menu))),
+        Ic::G(Some(g)) => Some(Ok(gtk::Image::from_gicon(&g, gtk::IconSize::Menu))),
+        Ic::G(None) | Ic::Blank => Some(Err(())),
+        Ic::No => None,
     };
     match img {
-        Some(i) => {
+        Some(Ok(i)) => {
             i.set_pixel_size(16);
             bx.pack_start(&i, false, false, 0);
         }
-        None => {
+        Some(Err(())) => {
             let sp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             sp.set_size_request(16, 1);
             bx.pack_start(&sp, false, false, 0);
         }
+        None => {}
     }
     let lab = gtk::Label::new(Some(label));
     lab.set_xalign(0.0);
@@ -582,9 +635,14 @@ fn dead_item(label: &str) -> gtk::MenuItem {
     menu_item_ic(label, Ic::No, None, false, None)
 }
 
+fn check_item(label: &str, checked: bool, accel: Option<&str>, sensitive: bool, cb: Box<dyn Fn()>) -> gtk::MenuItem {
+    menu_item_ic(label, if checked { Ic::Name(TICK) } else { Ic::Blank }, accel, sensitive, Some(cb))
+}
+
 pub fn ctx_menu() -> gtk::Menu {
     let m = gtk::Menu::new();
     m.style_context().add_class("context-menu");
+    m.set_reserve_toggle_size(false);
     m
 }
 
@@ -879,6 +937,10 @@ impl Win {
             canvas
         };
         let canvases = [mk_canvas(), mk_canvas()];
+        for da in [&header.da, &side.da] {
+            da.drag_dest_set(gtk::DestDefaults::DROP, &[], gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK);
+            da.drag_dest_add_uri_targets();
+        }
         let mk_cap = || {
             let da = gtk::DrawingArea::new();
             da.set_size_request(-1, CAP_H as i32);
@@ -924,6 +986,8 @@ impl Win {
             status,
             canvases,
             caps,
+            fx: RefCell::new(Fx::default()),
+            fx_timer: RefCell::new(None),
             hsplit,
             act: Cell::new(0),
             split_on: Cell::new(false),
@@ -1112,6 +1176,10 @@ impl Win {
         for t in [a, b].into_iter().flatten() {
             t.remove();
         }
+        if let Some(t) = self.fx_timer.borrow_mut().take() {
+            t.remove();
+        }
+        *self.fx.borrow_mut() = Fx::default();
         {
             let mut s = self.st();
             s.tabs.clear();
@@ -1596,6 +1664,8 @@ impl Win {
     pub fn load_places(&self) {
         let home = model::home();
         let mut p: Vec<(String, PathBuf, &'static str)> = vec![("Home".into(), home.clone(), draw::G_HOME)];
+        let raw_bookmarks = sys::read_bookmarks();
+        let bookmarked: HashSet<PathBuf> = raw_bookmarks.iter().map(|(_, path)| path.clone()).collect();
         use glib::UserDirectory as U;
         for (lab, d, g) in [
             ("Desktop", U::Desktop, draw::G_DESKTOP),
@@ -1605,10 +1675,23 @@ impl Win {
             ("Pictures", U::Pictures, draw::G_PICS),
             ("Videos", U::Videos, draw::G_VIDS),
         ] {
-            let path = glib::user_special_dir(d).unwrap_or_else(|| home.join(lab));
-            if path != home && path.is_dir() {
-                p.push((lab.into(), path, g));
+            let path = glib::user_special_dir(d).filter(|p| *p != home && p.is_dir());
+            let path = match path {
+                Some(path) => path,
+                None => {
+                    // Some setups point every XDG dir at Home; still show real ~/Documents etc.
+                    let fallback = home.join(lab);
+                    if fallback == home || !fallback.is_dir() {
+                        continue;
+                    }
+                    fallback
+                }
+            };
+            // A pinned bookmark already supplies this row (with its pin and matching icon).
+            if bookmarked.contains(&path) {
+                continue;
             }
+            p.push((lab.into(), path, g));
         }
         let trash = glib::user_data_dir().join("Trash").join("files");
         if trash.is_dir() {
@@ -1618,7 +1701,7 @@ impl Win {
             p.iter().filter(|(l, _, _)| l != "Home" && l != "Trash").map(|(_, path, g)| (path.clone(), *g)).collect();
         let known: HashSet<PathBuf> = p.iter().map(|(_, x, _)| x.clone()).collect();
         let mut seen = known.clone();
-        let bookmarks: Vec<(String, PathBuf)> = sys::read_bookmarks().into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
+        let bookmarks: Vec<(String, PathBuf)> = raw_bookmarks.into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
         let devices = model::read_devices();
         let network = sys::network_mounts();
         let cloud = sys::cloud_apps();
@@ -2528,6 +2611,187 @@ impl Win {
         job
     }
 
+    fn fx_redraw(&self, area: FxArea) {
+        match area {
+            FxArea::Side => self.side.queue_draw(),
+            FxArea::Header => self.header.queue_draw(),
+            FxArea::Canvas(k) => {
+                if let Some(c) = self.canvases.get(k) {
+                    c.queue_draw();
+                }
+            }
+        }
+    }
+
+    fn ensure_fx_tick(self: &Rc<Self>) {
+        if self.fx_timer.borrow().is_some() {
+            return;
+        }
+        let w = self.weak();
+        let id = glib::timeout_add_local(Duration::from_millis(16), move || {
+            let Some(w) = w.upgrade() else { return glib::ControlFlow::Break };
+            if !w.alive.get() {
+                return glib::ControlFlow::Break;
+            }
+            let reduced = crate::theme::reduced_motion();
+            let (hover_area, pulse_area, spring, active) = {
+                let mut fx = w.fx.borrow_mut();
+                let hover_area = fx.hover.as_ref().map(|h| h.area);
+                let hover_anim = !reduced && fx.hover.as_ref().is_some_and(|h| h.since.elapsed().as_secs_f64() < FX_HOVER_DUR);
+                let mut pulse_area = None;
+                let mut pulse_anim = false;
+                if let Some(p) = &fx.pulse {
+                    pulse_area = Some(p.area);
+                    if p.since.elapsed().as_secs_f64() >= FX_DROP_DUR {
+                        fx.pulse = None;
+                    } else {
+                        pulse_anim = true;
+                    }
+                }
+                let mut spring = None;
+                if let Some(d) = &fx.dwell {
+                    if d.start.elapsed().as_secs_f64() >= TAB_DWELL_DUR {
+                        spring = Some(d.tab);
+                        fx.dwell = None;
+                    }
+                }
+                let dwell_anim = fx.dwell.is_some();
+                (hover_area, pulse_area, spring, hover_anim || pulse_anim || dwell_anim)
+            };
+            if let Some(a) = hover_area {
+                w.fx_redraw(a);
+            }
+            if let Some(a) = pulse_area {
+                w.fx_redraw(a);
+            }
+            if let Some(i) = spring {
+                w.spring_tab(i);
+            }
+            if active {
+                glib::ControlFlow::Continue
+            } else {
+                *w.fx_timer.borrow_mut() = None;
+                glib::ControlFlow::Break
+            }
+        });
+        *self.fx_timer.borrow_mut() = Some(id);
+    }
+
+    pub fn set_fx_hover(self: &Rc<Self>, area: FxArea, hit: Hit, rect: Rect, col: Col) {
+        let mut redraw = Vec::new();
+        let mut entered = false;
+        let mut dwell_tab = None;
+        if area == FxArea::Header {
+            if let Hit::Tab(i) = &hit {
+                let s = self.st();
+                if *i != s.tab && s.tabs.get(*i).is_some_and(|t| t.virt.is_none()) {
+                    dwell_tab = Some(*i);
+                }
+            }
+        }
+        {
+            let mut fx = self.fx.borrow_mut();
+            if let Some(h) = fx.hover.as_mut().filter(|h| h.area == area && h.hit == hit) {
+                if h.rect != rect || h.col != col {
+                    h.rect = rect;
+                    h.col = col;
+                    redraw.push(area);
+                }
+            } else {
+                entered = true;
+                if let Some(old) = fx.hover.replace(FxHover { area, hit, rect, col, since: Instant::now() }) {
+                    redraw.push(old.area);
+                }
+                redraw.push(area);
+                fx.dwell = dwell_tab.map(|tab| TabDwell { tab, start: Instant::now() });
+            }
+        }
+        for a in redraw {
+            self.fx_redraw(a);
+        }
+        if entered && (dwell_tab.is_some() || !crate::theme::reduced_motion()) {
+            self.ensure_fx_tick();
+        }
+    }
+
+    pub fn clear_fx_hover(self: &Rc<Self>, area: Option<FxArea>) {
+        let (old, clear_dwell) = {
+            let mut fx = self.fx.borrow_mut();
+            let hit = area.map_or(true, |a| fx.hover.as_ref().is_some_and(|h| h.area == a));
+            if hit {
+                let old = fx.hover.take();
+                let d = fx.dwell.take();
+                (old, d.is_some())
+            } else {
+                (None, false)
+            }
+        };
+        match old {
+            Some(h) => self.fx_redraw(h.area),
+            None if clear_dwell => self.header.queue_draw(),
+            None => {}
+        }
+    }
+
+    pub fn pulse_fx(self: &Rc<Self>, area: FxArea, rect: Rect, col: Col) {
+        let mut redraw = vec![area];
+        {
+            let mut fx = self.fx.borrow_mut();
+            if let Some(old) = fx.pulse.replace(FxPulse { area, rect, col, since: Instant::now() }) {
+                if old.area != area {
+                    redraw.push(old.area);
+                }
+            }
+        }
+        for a in redraw {
+            self.fx_redraw(a);
+        }
+        self.ensure_fx_tick();
+    }
+
+    pub fn begin_drag_fx(self: &Rc<Self>, pane: usize, paths: Vec<PathBuf>) {
+        self.fx.borrow_mut().src = Some(DragSrcFx { pane, paths: paths.into_iter().collect() });
+        if let Some(c) = self.canvases.get(pane) {
+            c.queue_draw();
+        }
+    }
+
+    pub fn end_drag_fx(self: &Rc<Self>) {
+        let pane = self.fx.borrow_mut().src.take().map(|s| s.pane);
+        {
+            let mut fx = self.fx.borrow_mut();
+            fx.hover = None;
+            fx.dwell = None;
+        }
+        if let Some(c) = pane.and_then(|k| self.canvases.get(k)) {
+            c.queue_draw();
+        }
+        self.side.queue_draw();
+        self.header.queue_draw();
+    }
+
+    fn spring_tab(self: &Rc<Self>, i: usize) {
+        let active = self.st().tab;
+        if i != active && self.st().tabs.get(i).is_some_and(|t| t.virt.is_none()) {
+            self.switch_tab(i as i64);
+        }
+        {
+            let mut fx = self.fx.borrow_mut();
+            fx.hover = None;
+            fx.dwell = None;
+        }
+        self.header.queue_draw();
+    }
+
+    pub fn source_dim(&self, pane: usize, path: &Path) -> f64 {
+        if let Some(src) = &self.fx.borrow().src {
+            if src.pane == pane && src.paths.contains(path) {
+                return 0.40;
+            }
+        }
+        1.0
+    }
+
     pub fn extract_archives(self: &Rc<Self>, paths: &[PathBuf], here: bool) {
         if paths.is_empty() {
             return;
@@ -3225,7 +3489,7 @@ impl Win {
         let cur = self.st().mode();
         for mo in Mode::ALL {
             let accel = format!("Ctrl+{}", mo.index() + 1);
-            view.append(&menu_item(mo.name(), (cur == mo).then_some(TICK), Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
+            view.append(&check_item(mo.name(), cur == mo, Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
         }
         m.append(&sub_item("View", &view));
         m.append(&sub_item("Sort By", &self.sort_menu()));
@@ -3360,18 +3624,18 @@ impl Win {
             (s.t().sort_key, s.t().sort_rev)
         };
         for (key, lab) in [(SortKey::Name, "Name"), (SortKey::Mtime, "Date modified"), (SortKey::Type, "Type"), (SortKey::Size, "Size")] {
-            m.append(&menu_item(lab, (k == key).then_some(TICK), None, true, self.cb(move |w| {
+            m.append(&check_item(lab, k == key, None, true, self.cb(move |w| {
                 if w.st().t().sort_key != key {
                     w.set_sort(key, None);
                 }
             })));
         }
         m.append(&gtk::SeparatorMenuItem::new());
-        m.append(&menu_item("Ascending", (!rev).then_some(TICK), None, true, self.cb(|w| {
+        m.append(&check_item("Ascending", !rev, None, true, self.cb(|w| {
             let k = w.st().t().sort_key;
             w.set_sort(k, Some(false));
         })));
-        m.append(&menu_item("Descending", rev.then_some(TICK), None, true, self.cb(|w| {
+        m.append(&check_item("Descending", rev, None, true, self.cb(|w| {
             let k = w.st().t().sort_key;
             w.set_sort(k, Some(true));
         })));
@@ -3386,16 +3650,16 @@ impl Win {
         };
         for mo in Mode::ALL {
             let accel = format!("Ctrl+{}", mo.index() + 1);
-            m.append(&menu_item(mo.name(), (cur == mo).then_some(TICK), Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
+            m.append(&check_item(mo.name(), cur == mo, Some(&accel), true, self.cb(move |w| w.set_mode(mo, false))));
         }
         if cfg_get(|c| c.views.iter().any(|(k, _)| *k == key)) {
             m.append(&menu_item(&format!("Automatic ({})", auto.name()), None, None, true, self.cb(move |w| w.set_mode(auto, false))));
         }
         m.append(&gtk::SeparatorMenuItem::new());
-        m.append(&menu_item("Details Pane", cfg_get(|c| c.details).then_some(TICK), Some("Alt+P"), true, self.cb(|w| w.toggle_details())));
-        m.append(&menu_item("Terminal", self.term.panel.is_visible().then_some(TICK), Some("F12"), true, self.cb(|w| w.toggle_term())));
-        m.append(&menu_item("Split View", self.split_on.get().then_some(TICK), Some("Ctrl+\\"), true, self.cb(|w| w.toggle_split())));
-        m.append(&menu_item("Hidden Files", cfg_get(|c| c.hidden).then_some(TICK), Some("Ctrl+H"), true, self.cb(|w| w.toggle_hidden())));
+        m.append(&check_item("Details Pane", cfg_get(|c| c.details), Some("Alt+P"), true, self.cb(|w| w.toggle_details())));
+        m.append(&check_item("Terminal", self.term.panel.is_visible(), Some("F12"), true, self.cb(|w| w.toggle_term())));
+        m.append(&check_item("Split View", self.split_on.get(), Some("Ctrl+\\"), true, self.cb(|w| w.toggle_split())));
+        m.append(&check_item("Hidden Files", cfg_get(|c| c.hidden), Some("Ctrl+H"), true, self.cb(|w| w.toggle_hidden())));
         m
     }
 
@@ -3505,6 +3769,7 @@ impl Win {
             "details" => self.toggle_details(),
             "term" => self.toggle_term(),
             "split" => self.toggle_split(),
+            "update" => self.check_updates(),
             _ => {}
         }
     }
