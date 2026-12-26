@@ -85,7 +85,7 @@ window in the running instance. `lunar --service` runs it windowless for D-Bus a
 - **Split view** (`Ctrl+\`, or Split in the command bar): two folders side by side. Each pane has a title
   with its path, an item count and a `×`; the active one is highlighted and the other's selection goes
   grey. The address bar, sidebar, details pane and status bar follow the active pane. `Tab` or a click
-  switches pane. Drag between panes to copy (Shift: move), or press `Shift+F5` / `Shift+F6` to copy /
+  switches pane. Drag between panes to move (Ctrl: copy, Ctrl+Shift: link), or press `Shift+F5` / `Shift+F6` to copy /
   move the selection into the other pane's folder (also in the right-click menu). Each pane shows one of
   your tabs, so clicking a tab puts it in the active pane. Closing the split keeps the pane you're in.
 - **Details pane** (`Alt+P`) is 284 px wide (256 px on narrower windows). It shows a large preview of the
@@ -121,11 +121,19 @@ remembers it for that folder.
 - **Trash** shows its item count.
 
 Click **This PC** or **Network** to collapse the section. Middle-click any entry to open it in a new tab.
+Drag files or folders onto a place, bookmark, mounted drive or Trash to move them there.
 
 ## File operations
 
 - **Copy / move / link / trash / delete** run on a worker thread. Progress, speed and `✕ CANCEL` sit in
   the status line; the pasted files end up selected.
+- **Drag and drop**: drag selected files or folders onto another pane, tab, breadcrumb, sidebar place,
+  bookmark, mounted drive, or Trash — even into another Lunar window. Drops inside lunar move by
+  default (`Ctrl` copies, `Ctrl+Shift` links). A compact glass card (same tint and `glass` opacity as
+  the main window) lifts with the selection, targets fill like a selection, and drops settle with a
+  quick flash; the system reduce-motion setting is honored. Drops from other apps copy by default
+  (`Shift` moves). Hold a dragged file over another tab for 0.5 s and Lunar enters that tab so you
+  can drop into a folder inside it.
 - **Name clashes** ask once — *Replace* (*Merge* for folders), *Keep Both* (`name (copy 2).ext`), *Skip*
   — with "apply to all". Copying into the same folder keeps both automatically.
 - Folders merge, symlinks stay symlinks, a folder can't be put inside itself, read-only folders delete.

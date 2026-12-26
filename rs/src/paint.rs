@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use gtk::cairo::Context;
+use gtk::cairo::{Context, ImageSurface};
 use gtk::prelude::*;
 
 use crate::draw::*;
@@ -90,6 +90,7 @@ impl Win {
         self.draw_tabs(s, pt, w, hits, hover);
         self.draw_address(s, pt, w, hits, hover);
         self.draw_commands(s, pt, w, hits, hover);
+        self.draw_fx(cr, FxArea::Header);
     }
 
     fn draw_tabs(&self, s: &S, pt: &Pt, w: f64, hits: &mut Vec<(Hit, Rect)>, hover: &Option<Hit>) {
@@ -353,7 +354,7 @@ impl Win {
         }
     }
 
-    pub fn draw_files(&self, da: &gtk::DrawingArea, cr: &Context, quiet: bool) {
+    pub fn draw_files(&self, da: &gtk::DrawingArea, cr: &Context, quiet: bool, k: usize) {
         let (w, h) = (da.allocated_width() as f64, da.allocated_height() as f64);
         let Ok(mut s) = self.s.try_borrow_mut() else { return };
         s.hits.clear();
@@ -365,8 +366,8 @@ impl Win {
         s.canvas_focus = da.has_focus();
         let pt = Pt::new(cr);
         match s.mode() {
-            Mode::Details => self.draw_details(&mut s, &pt, w, h),
-            m => self.draw_tiles(&mut s, &pt, w, h, m),
+            Mode::Details => self.draw_details(&mut s, &pt, w, h, k),
+            m => self.draw_tiles(&mut s, &pt, w, h, m, k),
         }
     }
 
@@ -491,12 +492,6 @@ impl Win {
             cr.set_line_width(1.0);
             stroke(cr);
         }
-        if s.drop_row == Some(i) {
-            rrect(cr, x + 0.75, y + 0.75, w - 1.5, h - 1.5, r);
-            setc(cr, ACC, 0.95);
-            cr.set_line_width(1.5);
-            stroke(cr);
-        }
     }
 
     fn scrollbar(cr: &Context, scroll: f64, x: f64, y: f64, h: f64, content: f64, maxs: f64) {
@@ -510,7 +505,7 @@ impl Win {
         fill(cr);
     }
 
-    fn draw_details(&self, s: &mut S, pt: &Pt, w: f64, h: f64) {
+    fn draw_details(&self, s: &mut S, pt: &Pt, w: f64, h: f64, k: usize) {
         let cr = pt.cr;
         let hov = s.hover.clone();
         let virt = s.t().virt.is_some();
@@ -576,7 +571,7 @@ impl Win {
             let e = s.t().view[i].clone();
             let ry = ay + i as f64 * rh - scroll;
             self.row_bg(s, cr, i, &e, p, ry + 1.0, w - 2.0 * p, rh - 2.0, 6.0);
-            let dim = if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 };
+            let dim = (if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 }) * self.source_dim(k, &e.path);
             let (nx, nw) = col("name").unwrap();
             file_icon(pt, &e, nx, ry + (rh - 18.0) / 2.0, 18.0, dim, s.special(&e));
             let mut tx = nx + 30.0;
@@ -607,11 +602,12 @@ impl Win {
                 pt.text(sx + sw, ry, &hsize(e.size)).col(T2).px(12.5).right().vbox(rh).a(dim * 0.95).go();
             }
         }
+        self.draw_fx(cr, FxArea::Canvas(k));
         let _ = cr.restore();
         Win::scrollbar(cr, scroll, w - 6.0, ay, ah, n as f64 * rh, maxs);
     }
 
-    fn draw_tiles(&self, s: &mut S, pt: &Pt, w: f64, h: f64, mode: Mode) {
+    fn draw_tiles(&self, s: &mut S, pt: &Pt, w: f64, h: f64, mode: Mode, k: usize) {
         let p = 18.0;
         let n = s.t().view.len();
         let (cols, cw, gap, bx, ch) = if mode == Mode::Icons {
@@ -647,12 +643,13 @@ impl Win {
                 let e = s.t().view[i].clone();
                 let (x, y) = (p + c as f64 * (cw + gap), pad + r as f64 * rh - scroll);
                 if mode == Mode::Icons {
-                    self.icon_tile(s, pt, i, &e, x, y, cw, ch, bx);
+                    self.icon_tile(s, pt, i, &e, x, y, cw, ch, bx, k);
                 } else {
-                    self.media_tile(s, pt, i, &e, x, y, cw, ch, bx);
+                    self.media_tile(s, pt, i, &e, x, y, cw, ch, bx, k);
                 }
             }
         }
+        self.draw_fx(pt.cr, FxArea::Canvas(k));
         Win::scrollbar(pt.cr, scroll, w - 6.0, 0.0, h, pad * 2.0 + rows as f64 * rh - gap, maxs);
     }
 
@@ -668,10 +665,10 @@ impl Win {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn icon_tile(&self, s: &S, pt: &Pt, i: usize, e: &Entry, x: f64, y: f64, cw: f64, _ch: f64, bx: f64) {
+    fn icon_tile(&self, s: &S, pt: &Pt, i: usize, e: &Entry, x: f64, y: f64, cw: f64, _ch: f64, bx: f64, k: usize) {
         let cr = pt.cr;
         self.row_bg(s, cr, i, e, x, y, cw, _ch, 8.0);
-        let dim = if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 };
+        let dim = (if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 }) * self.source_dim(k, &e.path);
         let (px, py, pw, ph) = (x + 10.0, y + 10.0, cw - 20.0, bx - 6.0);
         let pic = Win::pic_for(e);
         match &pic {
@@ -697,12 +694,12 @@ impl Win {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn media_tile(&self, s: &S, pt: &Pt, i: usize, e: &Entry, x: f64, y: f64, cw: f64, _ch: f64, bx: f64) {
+    fn media_tile(&self, s: &S, pt: &Pt, i: usize, e: &Entry, x: f64, y: f64, cw: f64, _ch: f64, bx: f64, k: usize) {
         let cr = pt.cr;
         let t = s.t();
         let sel = t.sel.contains(&e.path);
         let hv = s.hover == Some(Hit::Row(i));
-        let dim = if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 };
+        let dim = (if e.hidden || s.cut.contains(&e.path) { 0.5 } else { 1.0 }) * self.source_dim(k, &e.path);
         let r = 10.0;
         rrect(cr, x, y, cw, bx, r);
         setc(cr, CRUST, 0.50);
@@ -784,12 +781,6 @@ impl Win {
             rrect(cr, x - 2.5, y - 2.5, cw + 5.0, bx + 5.0, r + 2.0);
             setc(cr, ACC, 0.45);
             cr.set_line_width(1.0);
-            stroke(cr);
-        }
-        if s.drop_row == Some(i) {
-            rrect(cr, x - 3.0, y - 3.0, cw + 6.0, bx + 6.0, r + 3.0);
-            setc(cr, ACC, 1.0);
-            cr.set_line_width(2.0);
             stroke(cr);
         }
         let ty = y + bx + 9.0;
@@ -1054,7 +1045,17 @@ impl Win {
             row(&mut y, hits, Row { hit: Hit::Place(path.clone()), label, glyph, col: place_col(label), active: is_here(path), depth: 0.0, right, rcol, pin: false, icon: None });
         }
         for (label, path) in &s.bookmarks {
-            row(&mut y, hits, Row { hit: Hit::Bookmark(path.clone()), label, glyph: G_FOLDER, col: FOLDER_BOT, active: is_here(path), depth: 0.0, right: None, rcol: T3, pin: true, icon: None });
+            let (glyph, col) = match label.to_ascii_lowercase().as_str() {
+                "desktop" => (G_DESKTOP, place_col("Desktop")),
+                "documents" | "document" | "docs" => (G_DOCS, place_col("Documents")),
+                "downloads" | "download" => (G_DOWNLOAD, place_col("Downloads")),
+                "music" => (G_MUSIC, place_col("Music")),
+                "pictures" | "picture" | "photos" => (G_PICS, place_col("Pictures")),
+                "videos" | "video" | "movies" => (G_VIDS, place_col("Videos")),
+                "projects" | "project" | "code" | "dev" => (G_CODE, IC_MAUVE),
+                _ => (G_FOLDER, FOLDER_BOT),
+            };
+            row(&mut y, hits, Row { hit: Hit::Bookmark(path.clone()), label, glyph, col, active: is_here(path), depth: 0.0, right: None, rcol: T3, pin: true, icon: None });
         }
         sep(&mut y);
         if section(&mut y, hits, "pc", "This PC", G_PC, place_col("This PC")) {
@@ -1118,7 +1119,67 @@ impl Win {
             let nt = s.badges.trash;
             row(&mut y, hits, Row { hit: Hit::Place(trash.clone()), label: "Trash", glyph: G_TRASH, col: place_col("Trash"), active: is_here(trash), depth: 0.0, right: (nt > 0).then(|| nt.to_string()), rcol: T3, pin: false, icon: None });
         }
+        self.draw_fx(cr, FxArea::Side);
         y + scroll + 12.0
+    }
+
+    fn draw_fx(&self, cr: &Context, area: FxArea) {
+        let fx = self.fx.borrow();
+        let reduced = crate::theme::reduced_motion();
+        if let Some(h) = fx.hover.as_ref().filter(|h| h.area == area) {
+            if !matches!(h.hit, Hit::Blank) {
+                let t = h.since.elapsed().as_secs_f64();
+                let enter = if reduced { 1.0 } else { (t / FX_HOVER_DUR).min(1.0) };
+                let e = crate::theme::ease_out(enter);
+                let (x, y, w, hh) = h.rect;
+                let rad = (hh.min(40.0) * 0.19).clamp(6.0, 9.0);
+                let dy = if reduced { 0.0 } else { (1.0 - e) * 3.0 };
+                let inset = if reduced { 0.0 } else { (1.0 - e) * 1.0 };
+                let (hx, hy, hw, hh2) = (x + inset, y + dy + inset, w - 2.0 * inset, hh - 2.0 * inset);
+                rrect(cr, hx, hy, hw, hh2, rad);
+                setc(cr, h.col, 0.16 * e);
+                fill(cr);
+                rrect(cr, hx + 0.5, hy + 0.5, (hw - 1.0).max(0.0), (hh2 - 1.0).max(0.0), (rad - 0.5).max(0.0));
+                let lw = if matches!(area, FxArea::Canvas(_)) && hh > 60.0 { 1.5 } else { 1.0 };
+                setc(cr, h.col, 0.46 * e);
+                cr.set_line_width(lw);
+                stroke(cr);
+                if area == FxArea::Header {
+                    if let Hit::Tab(i) = h.hit {
+                        if let Some(d) = fx.dwell.as_ref().filter(|d| d.tab == i) {
+                            let prog = if reduced { 1.0 } else { (d.start.elapsed().as_secs_f64() / TAB_DWELL_DUR).min(1.0) };
+                            let plw = ((w - 18.0) * prog).max(0.0);
+                            if plw > 0.5 {
+                                rrect(cr, x + 9.0, y + hh - 6.0, plw, 2.0, 1.0);
+                                setc(cr, h.col, if reduced { 0.32 } else { 0.85 * e });
+                                fill(cr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = fx.pulse.as_ref().filter(|p| p.area == area) {
+            let t = p.since.elapsed().as_secs_f64();
+            if t < FX_DROP_DUR {
+                let k = (t / FX_DROP_DUR).min(1.0);
+                let e = crate::theme::ease_out(k);
+                let fade = 1.0 - e;
+                let (x, y, w, hh) = p.rect;
+                let rad = (hh.min(40.0) * 0.19).clamp(6.0, 9.0);
+                let grow = if reduced { 0.0 } else { 2.0 * fade };
+                let (rx, ry) = (x - grow, y - grow);
+                let (rw, rh) = (w + 2.0 * grow, hh + 2.0 * grow);
+                rrect(cr, rx, ry, rw, rh, rad + grow * 0.5);
+                setc(cr, p.col, 0.22 * fade);
+                fill(cr);
+                rrect(cr, rx + 0.5, ry + 0.5, (rw - 1.0).max(0.0), (rh - 1.0).max(0.0), rad);
+                let lw = if matches!(area, FxArea::Canvas(_)) && hh > 60.0 { 1.5 } else { 1.0 };
+                setc(cr, p.col, 0.55 * fade);
+                cr.set_line_width(lw);
+                stroke(cr);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1520,6 +1581,55 @@ impl Win {
         s.pv_max = pv_max;
         s.pv_scroll = pv_scroll;
     }
+}
+
+pub fn drag_card(entries: &[Rc<Entry>]) -> Option<ImageSurface> {
+    let n = entries.len();
+    let first = entries.first()?;
+    let (name_w, plus_w) = {
+        let measure = ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).ok()?;
+        let mcr = Context::new(&measure).ok()?;
+        let mpt = Pt::new(&mcr);
+        let name_w = mpt.width(&first.name, 12.5, UI, 500).min(176.0);
+        let plus_w = if n > 1 { 8.0 + mpt.width(&format!("+{}", n - 1), 11.0, UI, 500) } else { 0.0 };
+        (name_w, plus_w)
+    };
+    let (cwp, chp) = (12.0, 10.0);
+    let card_w = (12.0 + 24.0 + 8.0 + name_w + plus_w + 12.0).max(112.0);
+    let card_h = 40.0;
+    let surface = ImageSurface::create(gtk::cairo::Format::ARgb32, (card_w + cwp + 14.0).ceil() as i32, 62).ok()?;
+    let cr = Context::new(&surface).ok()?;
+    let pt = Pt::new(&cr);
+    let (x, y, w, h, r) = (cwp, chp, card_w, card_h, 8.0);
+    if n > 1 {
+        paint_glass_rrect(&cr, x + 6.0, y + 5.0, w, h, r);
+        rrect(&cr, x + 6.5, y + 5.5, w - 1.0, h - 1.0, r - 0.5);
+        setc(&cr, T1, 0.08);
+        cr.set_line_width(1.0);
+        stroke(&cr);
+        paint_glass_rrect(&cr, x + 3.0, y + 2.5, w, h, r);
+        rrect(&cr, x + 3.5, y + 3.0, w - 1.0, h - 1.0, r - 0.5);
+        setc(&cr, T1, 0.10);
+        cr.set_line_width(1.0);
+        stroke(&cr);
+    }
+    rrect(&cr, x, y + 2.5, w, h, r);
+    setc(&cr, CRUST, 0.30);
+    fill(&cr);
+    paint_glass_rrect(&cr, x, y, w, h, r);
+    rrect(&cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5);
+    setc(&cr, T1, 0.14);
+    cr.set_line_width(1.0);
+    stroke(&cr);
+    file_icon(&pt, first, x + 12.0, y + (h - 24.0) / 2.0, 24.0, 1.0, None);
+    let tx = x + 12.0 + 24.0 + 8.0;
+    let maxw = (w - (tx - x) - 12.0 - plus_w).max(16.0);
+    pt.text(tx, y, &first.name).px(12.5).wt(500).col(T1).vbox(h).maxw(maxw).flat().go();
+    if n > 1 {
+        let label = format!("+{}", n - 1);
+        pt.text(x + w - 12.0, y, &label).px(11.0).wt(500).col(T3).right().vbox(h).flat().go();
+    }
+    Some(surface)
 }
 
 fn fmt_g(v: f64) -> String {
