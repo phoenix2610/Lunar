@@ -6,6 +6,7 @@ mod draw;
 mod fileops;
 mod input;
 mod media;
+mod media_process;
 mod model;
 mod paint;
 mod sys;
