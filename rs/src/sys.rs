@@ -346,39 +346,105 @@ fn uca_type(path: &Path, is_dir: bool) -> &'static str {
     }
 }
 
-pub fn fnmatch(name: &str, pat: &str) -> bool {
-    fn go(n: &[char], p: &[char]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some('*') => (0..=n.len()).any(|i| go(&n[i..], &p[1..])),
-            Some('?') => !n.is_empty() && go(&n[1..], &p[1..]),
-            Some('[') => {
-                let Some(end) = p.iter().skip(2).position(|&c| c == ']').map(|i| i + 2) else {
-                    return n.first() == Some(&'[') && go(&n[1..], &p[1..]);
-                };
-                let Some(&c) = n.first() else { return false };
-                let mut set = &p[1..end];
-                let neg = matches!(set.first(), Some('!') | Some('^'));
-                if neg {
-                    set = &set[1..];
-                }
-                let mut hit = false;
-                let mut i = 0;
-                while i < set.len() {
-                    if i + 2 < set.len() && set[i + 1] == '-' {
-                        hit |= set[i] <= c && c <= set[i + 2];
-                        i += 3;
-                    } else {
-                        hit |= set[i] == c;
-                        i += 1;
-                    }
-                }
-                hit != neg && go(&n[1..], &p[end + 1..])
-            }
-            Some(&c) => n.first() == Some(&c) && go(&n[1..], &p[1..]),
+#[cfg(test)]
+mod glob_tests {
+    use super::fnmatch;
+
+    #[test]
+    fn wildcard_and_character_class_semantics() {
+        for (name, pattern, expected) in [
+            ("", "", true), ("", "*", true), ("", "?", false),
+            ("photo.JPG", "*.JPG", true), ("photo.JPG", "*.jpg", false),
+            ("aβc", "a?c", true), ("aβc", "a[α-γ]c", true),
+            ("ac", "[!b]c", true), ("bc", "[^b]c", false),
+            ("]", "[]]", true), ("[", "[", true), ("[]", "[]", true),
+            ("x", "[z-a]", false), ("x", "[!z-a]", true),
+            ("a-b", "a[-]b", true), ("abc", "**a**b**c*", true),
+            ("abc", "a*b*d", false), ("file.txt", "*.txt;*.md", false),
+        ] {
+            assert_eq!(fnmatch(name, pattern), expected, "{name:?} {pattern:?}");
         }
     }
-    go(&name.chars().collect::<Vec<_>>(), &pat.chars().collect::<Vec<_>>())
+
+    #[test]
+    fn long_nonmatching_wildcard_pattern_finishes() {
+        let name = "a".repeat(160);
+        let pattern = "*a".repeat(80) + "b";
+        assert!(!fnmatch(&name, &pattern));
+        assert!(fnmatch(&name, &("*a".repeat(80) + "*")));
+    }
+}
+
+// Match custom-action file patterns without recursively retrying every split of
+// a wildcard. The menu runs this for each selected file on the GTK thread.
+pub fn fnmatch(name: &str, pat: &str) -> bool {
+    enum Part {
+        Star,
+        Any,
+        Literal(char),
+        Set { negated: bool, ranges: Vec<(char, char)> },
+    }
+
+    let pattern: Vec<char> = pat.chars().collect();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < pattern.len() {
+        let c = pattern[i];
+        let part = match c {
+            '*' => Part::Star,
+            '?' => Part::Any,
+            '[' => {
+                if let Some(end) = pattern[i..].iter().skip(2).position(|&c| c == ']').map(|n| i + n + 2) {
+                    let mut set = &pattern[i + 1..end];
+                    let negated = matches!(set.first(), Some('!') | Some('^'));
+                    if negated {
+                        set = &set[1..];
+                    }
+                    let mut ranges = Vec::new();
+                    let mut j = 0;
+                    while j < set.len() {
+                        if j + 2 < set.len() && set[j + 1] == '-' {
+                            ranges.push((set[j], set[j + 2]));
+                            j += 3;
+                        } else {
+                            ranges.push((set[j], set[j]));
+                            j += 1;
+                        }
+                    }
+                    i = end;
+                    Part::Set { negated, ranges }
+                } else {
+                    Part::Literal('[')
+                }
+            }
+            _ => Part::Literal(c),
+        };
+        parts.push(part);
+        i += 1;
+    }
+
+    let name: Vec<char> = name.chars().collect();
+    // next[j] describes whether the already-processed pattern suffix matches
+    // name[j..]. A star can consume nothing or one more character.
+    let mut next = vec![false; name.len() + 1];
+    let mut row = next.clone();
+    next[name.len()] = true;
+    for part in parts.iter().rev() {
+        row[name.len()] = matches!(part, Part::Star) && next[name.len()];
+        for j in (0..name.len()).rev() {
+            row[j] = match part {
+                Part::Star => next[j] || row[j + 1],
+                Part::Any => next[j + 1],
+                Part::Literal(c) => name[j] == *c && next[j + 1],
+                Part::Set { negated, ranges } => {
+                    let hit = ranges.iter().any(|&(a, b)| a <= name[j] && name[j] <= b);
+                    hit != *negated && next[j + 1]
+                }
+            };
+        }
+        std::mem::swap(&mut next, &mut row);
+    }
+    next[0]
 }
 
 pub fn uca_match(files: &[(PathBuf, bool)]) -> Vec<Action> {
