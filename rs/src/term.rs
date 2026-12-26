@@ -262,6 +262,13 @@ impl Term {
         std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
     }
 
+    pub fn supports_shell_commands(&self) -> bool {
+        matches!(
+            Path::new(&self.shell).file_name().and_then(|s| s.to_str()),
+            Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+        )
+    }
+
     pub fn shell_idle(&self) -> bool {
         let (Some(v), Some(raw)) = (Term::vte(), self.raw()) else { return false };
         unsafe {
