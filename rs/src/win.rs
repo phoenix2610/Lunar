@@ -1664,6 +1664,8 @@ impl Win {
     pub fn load_places(&self) {
         let home = model::home();
         let mut p: Vec<(String, PathBuf, &'static str)> = vec![("Home".into(), home.clone(), draw::G_HOME)];
+        let raw_bookmarks = sys::read_bookmarks();
+        let bookmarked: HashSet<PathBuf> = raw_bookmarks.iter().map(|(_, path)| path.clone()).collect();
         use glib::UserDirectory as U;
         for (lab, d, g) in [
             ("Desktop", U::Desktop, draw::G_DESKTOP),
@@ -1673,10 +1675,23 @@ impl Win {
             ("Pictures", U::Pictures, draw::G_PICS),
             ("Videos", U::Videos, draw::G_VIDS),
         ] {
-            let path = glib::user_special_dir(d).unwrap_or_else(|| home.join(lab));
-            if path != home && path.is_dir() {
-                p.push((lab.into(), path, g));
+            let path = glib::user_special_dir(d).filter(|p| *p != home && p.is_dir());
+            let path = match path {
+                Some(path) => path,
+                None => {
+                    // Some setups point every XDG dir at Home; still show real ~/Documents etc.
+                    let fallback = home.join(lab);
+                    if fallback == home || !fallback.is_dir() {
+                        continue;
+                    }
+                    fallback
+                }
+            };
+            // A pinned bookmark already supplies this row (with its pin and matching icon).
+            if bookmarked.contains(&path) {
+                continue;
             }
+            p.push((lab.into(), path, g));
         }
         let trash = glib::user_data_dir().join("Trash").join("files");
         if trash.is_dir() {
@@ -1686,7 +1701,7 @@ impl Win {
             p.iter().filter(|(l, _, _)| l != "Home" && l != "Trash").map(|(_, path, g)| (path.clone(), *g)).collect();
         let known: HashSet<PathBuf> = p.iter().map(|(_, x, _)| x.clone()).collect();
         let mut seen = known.clone();
-        let bookmarks: Vec<(String, PathBuf)> = sys::read_bookmarks().into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
+        let bookmarks: Vec<(String, PathBuf)> = raw_bookmarks.into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
         let devices = model::read_devices();
         let network = sys::network_mounts();
         let cloud = sys::cloud_apps();
