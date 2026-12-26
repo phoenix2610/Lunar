@@ -83,6 +83,78 @@ impl Dialog {
     }
 }
 
+/// Compress to a Size: shows the current size and asks for the most the result may weigh.
+/// Returns bytes (MB here are the same 1024² MB the file view shows).
+pub fn ask_target_size(parent: Option<&gtk::Window>, paths: &[PathBuf], sizes: &[u64]) -> Option<u64> {
+    use crate::convert::Fam;
+    const MB: f64 = 1024.0 * 1024.0;
+    let fam = paths.first().and_then(|p| crate::convert::family(p));
+    let largest = sizes.iter().copied().max().unwrap_or(0);
+    let cur = largest as f64 / MB;
+    let dlg = Dialog::new(parent, "Compress to a Size", 440, true);
+    let kind = match fam {
+        Some(Fam::Pdf) => "PDFs",
+        Some(Fam::Video) => "videos",
+        _ => "images",
+    };
+    let what = if paths.len() == 1 {
+        format!("“{}” is {}.", file_name(&paths[0]), model::hsize(largest))
+    } else {
+        format!("{} {kind}, the largest {}. Each is compressed to at most the size below.", paths.len(), model::hsize(largest))
+    };
+    dlg.body.pack_start(&wrapped(&what, "big"), false, false, 0);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.pack_start(&label("Make it at most", ""), false, false, 0);
+    let fine = cur < 10.0;
+    let lowest = if fine { 0.01 } else { 0.1 };
+    let max = (cur - lowest).max(lowest);
+    let spin = gtk::SpinButton::with_range(lowest, max, if fine { 0.1 } else { 0.5 });
+    spin.set_digits(if fine { 2 } else { 1 });
+    // A sensible start: about 60% of the current size, rounded to a whole MB once that's meaningful.
+    let start = if cur > 5.0 { (cur * 0.6).round() } else { (cur * 0.6 * 100.0).round() / 100.0 };
+    spin.set_value(start.clamp(lowest, max));
+    spin.set_activates_default(true);
+    row.pack_start(&spin, false, false, 0);
+    row.pack_start(&label("MB", ""), false, false, 0);
+    dlg.body.pack_start(&row, false, false, 0);
+    let presets: Vec<(&str, f64)> = match fam {
+        Some(Fam::Image) => vec![("5 MB", 5.0), ("2 MB", 2.0), ("1 MB", 1.0), ("500 KB", 500.0 / 1024.0), ("200 KB", 200.0 / 1024.0), ("Half", cur / 2.0)],
+        Some(Fam::Video) => vec![("50 MB", 50.0), ("25 MB", 25.0), ("10 MB (email)", 10.0), ("Half", cur / 2.0), ("Quarter", cur / 4.0)],
+        _ => vec![("10 MB (email)", 10.0), ("25 MB", 25.0), ("Half", cur / 2.0), ("Quarter", cur / 4.0)],
+    };
+    let bar = gtk::FlowBox::new();
+    bar.set_selection_mode(gtk::SelectionMode::None);
+    bar.set_max_children_per_line(6);
+    bar.set_column_spacing(6);
+    bar.set_row_spacing(6);
+    for (text, mb) in presets {
+        if mb >= cur || mb < lowest {
+            continue;
+        }
+        let b = gtk::Button::with_label(text);
+        let sp = spin.clone();
+        b.connect_clicked(move |_| sp.set_value((mb * 100.0).round() / 100.0));
+        bar.add(&b);
+    }
+    dlg.body.pack_start(&bar, false, false, 0);
+    let how = match fam {
+        Some(Fam::Pdf) => "Lunar lowers image resolution and quality only as far as needed to fit; text and drawings stay sharp.",
+        Some(Fam::Video) => "Lunar re-encodes at exactly the bitrate that fits (two passes, H.264 MP4) and lowers the resolution only when that bitrate is too low for full size.",
+        _ => "Lunar lowers quality first, then dimensions, only as far as needed to fit. Photos keep their format; PNG, BMP and TIFF become an optimised PNG. Location and camera data are removed.",
+    };
+    dlg.body.pack_start(&wrapped(&format!("{how} The original is kept."), "dim"), false, false, 0);
+    dlg.button("Cancel", gtk::ResponseType::Cancel, None);
+    dlg.button("Compress", gtk::ResponseType::Ok, Some("suggested-action"));
+    dlg.d.set_default_response(gtk::ResponseType::Ok);
+    dlg.d.show_all();
+    spin.grab_focus();
+    let r = dlg.d.run();
+    spin.update();
+    let mb = spin.value();
+    unsafe { dlg.d.destroy() };
+    (r == gtk::ResponseType::Ok).then_some((mb * MB) as u64)
+}
+
 pub fn ask_name(parent: Option<&gtk::Window>, title: &str, prompt: &str, initial: &str, ok: &str, check: Box<dyn Fn(&str) -> Option<String>>, select_stem: bool) -> Option<String> {
     let dlg = Dialog::new(parent, title, 400, true);
     dlg.body.pack_start(&label(prompt, "dim"), false, false, 0);

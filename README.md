@@ -144,6 +144,19 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
   uses `unzip`, `bsdtar` / `tar`, or `7z` (whichever is installed). Progress is shown in the status
   bar; Cancel stops the extractor and removes a destination folder it created. Encrypted archives
   aren't supported yet.
+- **Convert** (right-click): *Convert To* offers only what your installed tools can do — documents
+  (Markdown, HTML, Word, ODT, RTF, LaTeX, EPUB … ↔ each other and PDF) via pandoc and LibreOffice,
+  spreadsheets and slides via LibreOffice, PDF → Word / EPUB / Markdown / text via Calibre and poppler,
+  e-books via Calibre, images via ImageMagick (HEIC, AVIF, SVG in), audio and video via ffmpeg.
+  *PDF Tools*: **Compress to a Size…** (say 40 MB → 25 MB: Ghostscript lowers image resolution and
+  quality only as far as needed to fit, text stays sharp), three quick compression levels, merge,
+  split into pages, pages to images.
+  *Video Tools*: **Compress to a Size…** (two-pass H.264 at exactly the bitrate that fits; the
+  resolution drops only when needed) and quick 720p / 1080p / full-size presets. *Image Tools*:
+  **Compress to a Size…** (photos keep their format and lose quality, then dimensions; PNG / BMP /
+  TIFF become an optimised PNG) and combine images into one PDF.
+  Results land next to the original (`name.docx`, or `name (converted).docx` if taken) — nothing is
+  ever overwritten — with progress and `✕ CANCEL` in the status line.
 - **Clipboard** uses `x-special/gnome-copied-files`, so copy/paste works with Nautilus, Nemo, Thunar.
 - **Opening files** never picks a web browser for a non-web file; lunar prefers real viewers/editors,
   and terminal editors (nvim) open inside lunar's terminal.
@@ -191,6 +204,9 @@ Settings persist in `~/.config/lunar.json`.
 ## Run
 
 Needs `vte3` (`sudo pacman -S vte3`). `lunar [folder|file]`, the launcher, or Super+E.
+Conversions and compression use optional command-line tools (pandoc, LibreOffice, Calibre, Ghostscript,
+poppler, ImageMagick, ffmpeg): [`requirements.txt`](requirements.txt) lists what each one enables and the
+package names.
 lunar tiles like any other app (no float/size rule in `~/.config/hypr/conf/windowrule.conf`; its dialogs
 float on their own). Below 1100px wide (for example, tiled next to Drive) the details pane folds away and
 the sidebar slims down.

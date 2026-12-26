@@ -1,5 +1,6 @@
 mod app;
 mod archive;
+mod convert;
 mod iconic;
 mod dialogs;
 mod draw;

@@ -1202,13 +1202,20 @@ impl Win {
             });
         }
         let keys: Vec<String> = env("LUNAR_SNAPSHOT_KEYS").unwrap_or_default().split_whitespace().map(str::to_string).collect();
-        for (i, k) in keys.into_iter().enumerate() {
+        // Keys go out 250 ms apart; a "+N" token adds an N ms pause (for paced demos).
+        let mut at = 150u64;
+        for k in keys {
+            if let Some(ms) = k.strip_prefix('+').and_then(|v| v.parse::<u64>().ok()) {
+                at += ms;
+                continue;
+            }
             let ww = self.weak();
-            glib::timeout_add_local_once(Duration::from_millis(150 + 250 * i as u64), move || {
+            glib::timeout_add_local_once(Duration::from_millis(at), move || {
                 if let Some(w) = ww.upgrade() {
                     w.fake_key(&k);
                 }
             });
+            at += 250;
         }
         fn find_in(w: &Win, pat: &str) -> Option<usize> {
             let s = w.st();
@@ -1243,6 +1250,17 @@ impl Win {
         }
         if let Some(kb) = gw.display().default_seat().and_then(|s| s.keyboard()) {
             ev.set_device(Some(&kb));
+        }
+        // An open popup menu (the innermost submenu) takes keys first, like a real keyboard grab.
+        if let Some(m) = open_menu() {
+            unsafe {
+                let raw: *mut gdk::ffi::GdkEvent = ev.to_glib_none_mut().0;
+                let k = &mut (*raw).key;
+                glib::gobject_ffi::g_object_unref(k.window as *mut _);
+                k.window = m.window().map(|w| w.to_glib_full()).unwrap_or(std::ptr::null_mut());
+            }
+            m.event(&ev);
+            return;
         }
         match open_dialogs().pop() {
             Some(d) => {
@@ -2531,6 +2549,47 @@ impl Win {
         self.say(&format!("extracting {what}…"), ACC);
     }
 
+    /// Start a conversion, first asking for anything it needs (the target size for Compress to a Size).
+    fn start_convert(&self, op: crate::convert::Op, sources: Vec<PathBuf>) {
+        let op = match op {
+            crate::convert::Op::Shrink(0) => {
+                let sizes: Vec<u64> = sources.iter().map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).collect();
+                match dialogs::ask_target_size(Some(&self.window), &sources, &sizes) {
+                    Some(bytes) => crate::convert::Op::Shrink(bytes),
+                    None => return,
+                }
+            }
+            op => op,
+        };
+        self.run_convert(op, sources);
+    }
+
+    pub fn run_convert(&self, op: crate::convert::Op, sources: Vec<PathBuf>) {
+        let job = fo::start_convert(self.id, op, sources);
+        let guard = self.app.hold();
+        HOLDS.with(|h| h.borrow_mut().insert(job.id, guard));
+        self.status.queue_draw();
+    }
+
+    /// "converted “a.md” → a.pdf", with the size change for compression.
+    fn convert_summary(job: &Job, results: &[PathBuf], what: &str) -> String {
+        let verb = job.op.as_ref().map(|o| o.done_verb()).unwrap_or("converted");
+        if results.is_empty() {
+            return format!("nothing to convert — {what} already in that format");
+        }
+        let names: Vec<String> = results.iter().take(2).map(|r| file_name(r)).collect();
+        let more = if results.len() > 2 { format!(" +{}", results.len() - 2) } else { String::new() };
+        let mut m = format!("{verb} {what} → {}{more}", names.join(", "));
+        if matches!(job.op, Some(crate::convert::Op::Compress(_) | crate::convert::Op::Shrink(_))) && results.len() == 1 && job.sources.len() == 1 {
+            let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let (a, b) = (size(&job.sources[0]), size(&results[0]));
+            if a > 0 {
+                m += &format!(" ({} → {}, −{:.0}%)", crate::model::hsize(a), crate::model::hsize(b), (1.0 - b as f64 / a as f64) * 100.0);
+            }
+        }
+        m
+    }
+
     pub fn job_done(self: &Rc<Self>, job: &Arc<Job>) {
         let p = job.p.lock().unwrap();
         let n = job.sources.len();
@@ -2540,6 +2599,12 @@ impl Win {
         } else if !p.errors.is_empty() {
             let more = if p.errors.len() > 1 { format!(" (+{} more)", p.errors.len() - 1) } else { String::new() };
             (format!("failed: {}{more}", p.errors[0]), RED)
+        } else if job.kind == JobKind::Convert {
+            match p.notes.first() {
+                // e.g. a size target that couldn't be reached: the result is still there, but say so.
+                Some(n) => (format!("{} — {n}", Self::convert_summary(job, &p.results, &what)), AMBER),
+                None => (Self::convert_summary(job, &p.results, &what), ACC),
+            }
         } else {
             let verb = match job.kind {
                 JobKind::Copy => "copied",
@@ -2548,6 +2613,7 @@ impl Win {
                 JobKind::Trash => "moved to Trash",
                 JobKind::Delete => "deleted",
                 JobKind::Extract => "extracted",
+                JobKind::Convert => "converted",
             };
             (format!("{verb} {what}") + &job.dest.as_ref().map(|d| format!(" → {}", pretty(d))).unwrap_or_default(), ACC)
         };
@@ -2970,8 +3036,30 @@ impl Win {
         }
         match ev {
             Some(ev) => m.popup_at_pointer(Some(ev)),
-            None => m.popup_at_widget(self.cv(), gdk::Gravity::Center, gdk::Gravity::NorthWest, None),
+            // From the keyboard (Menu key, Shift+F10): open at the cursor row when it's on screen.
+            None => match (self.cursor_rect(), self.cv().window()) {
+                (Some(r), Some(win)) => m.popup_at_rect(&win, &r, gdk::Gravity::SouthWest, gdk::Gravity::NorthWest, None),
+                _ => m.popup_at_widget(self.cv(), gdk::Gravity::Center, gdk::Gravity::NorthWest, None),
+            },
         }
+    }
+
+    /// Where the keyboard cursor's item is drawn in the file view (a strip near the start of its
+    /// name), if it's visible.
+    fn cursor_rect(&self) -> Option<gdk::Rectangle> {
+        let s = self.s.try_borrow().ok()?;
+        let l = s.lay?;
+        let i = usize::try_from(s.t().cursor).ok()?;
+        if i >= s.t().view.len() {
+            return None;
+        }
+        let x = l.x0 + (i % l.cols) as f64 * (l.cw + l.gap);
+        let y = l.ay + l.pad + (i / l.cols) as f64 * l.rh - s.t().scroll;
+        let h = if l.cols == 1 { l.rh } else { l.ch };
+        if y + h < l.ay || y > l.ay + l.ah {
+            return None;
+        }
+        Some(gdk::Rectangle::new((x + 40.0) as i32, y as i32, 200, h as i32))
     }
 
     pub fn popup_under(&self, m: &gtk::Menu, rect: Rect, widget: Option<&gtk::Widget>) {
@@ -3065,6 +3153,9 @@ impl Win {
                 }
             }
         }
+        if !virt || paths.iter().all(|p| p.exists()) {
+            self.convert_menus(&m, &paths);
+        }
         if let Some(sub) = self.send_to_menu(&paths) {
             m.append(&sub_item("Send To", &sub));
         }
@@ -3148,6 +3239,30 @@ impl Win {
         m.append(&gtk::SeparatorMenuItem::new());
         m.append(&menu_item("Properties…", Some("document-properties"), None, true, self.cb(move |w| w.props(vec![cwd.clone()]))));
         self.popup(&m, ev);
+    }
+
+    /// "Convert To" and the PDF / video / image tools submenus, when the selection allows any.
+    fn convert_menus(self: &Rc<Self>, m: &gtk::Menu, paths: &[PathBuf]) {
+        let menus = crate::convert::menus(paths);
+        let fill = |rows: Vec<crate::convert::Row>| {
+            let sub = ctx_menu();
+            for row in rows {
+                match row {
+                    None => sub.append(&gtk::SeparatorMenuItem::new()),
+                    Some((label, op)) => {
+                        let p = paths.to_vec();
+                        sub.append(&menu_item(&label, None, None, true, self.cb(move |w| w.start_convert(op.clone(), p.clone()))));
+                    }
+                }
+            }
+            sub
+        };
+        if !menus.convert.is_empty() {
+            m.append(&sub_item("Convert To", &fill(menus.convert)));
+        }
+        if let Some((title, rows)) = menus.tools {
+            m.append(&sub_item(title, &fill(rows)));
+        }
     }
 
     pub fn side_menu(self: &Rc<Self>, hit: &Hit, ev: &gdk::EventButton) {
@@ -3616,6 +3731,26 @@ pub fn install_job_handlers(app: &gtk::Application) {
             answer(dialogs::ask_delete(w.as_ref().map(|w| &w.window), paths, why));
         }),
     });
+}
+
+/// The innermost visible popup menu (a submenu when one is open), for scripted keys.
+fn open_menu() -> Option<gtk::Menu> {
+    let depth = |m: &gtk::Menu| {
+        let mut d = 0;
+        let mut at = m.attach_widget();
+        while let Some(a) = at {
+            d += 1;
+            at = a.parent().and_then(|p| p.downcast::<gtk::Menu>().ok()).and_then(|pm| pm.attach_widget());
+        }
+        d
+    };
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .filter(|w| w.is_visible() && w.window_type() == gtk::WindowType::Popup)
+        .filter_map(|w| w.child().and_then(|c| c.downcast::<gtk::Menu>().ok()))
+        .filter(|m| m.is_visible())
+        .max_by_key(depth)
 }
 
 fn open_dialogs() -> Vec<gtk::Window> {

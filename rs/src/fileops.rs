@@ -30,6 +30,7 @@ pub enum JobKind {
     Trash,
     Delete,
     Extract,
+    Convert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -275,6 +276,8 @@ pub struct Prog {
     pub current: String,
     pub errors: Vec<String>,
     pub results: Vec<PathBuf>,
+    /// Things worth telling the user about a finished job that aren't errors.
+    pub notes: Vec<String>,
     policy: Option<Choice>,
 }
 
@@ -284,6 +287,8 @@ pub struct Job {
     pub kind: JobKind,
     pub sources: Vec<PathBuf>,
     pub dest: Option<PathBuf>,
+    /// What a Convert job does.
+    pub op: Option<crate::convert::Op>,
     pub cancel: gio::Cancellable,
     pub p: Mutex<Prog>,
     pub state: Mutex<State>,
@@ -315,6 +320,9 @@ impl Job {
         (by_bytes.max(by_items), true)
     }
     pub fn speed(&self) -> f64 {
+        if self.kind == JobKind::Convert {
+            return 0.0; // progress is a fraction of the work, not bytes
+        }
         let dt = self.started.elapsed().as_secs_f64();
         if dt > 0.5 { self.p.lock().unwrap().done as f64 / dt } else { 0.0 }
     }
@@ -328,6 +336,7 @@ impl Job {
             JobKind::Trash => "Trashing",
             JobKind::Delete => "Deleting",
             JobKind::Extract => "Extracting",
+            JobKind::Convert => self.op.as_ref().map(|o| o.verb()).unwrap_or("Converting"),
         };
         format!("{verb} {what}")
     }
@@ -371,7 +380,20 @@ pub fn any_running() -> bool {
     JOBS.with(|j| !j.borrow().is_empty())
 }
 
+/// Ask every job to stop (used when Lunar is told to quit by a signal).
+pub fn cancel_all() {
+    JOBS.with(|j| j.borrow().iter().for_each(|job| job.cancel.cancel()));
+}
+
 pub fn start(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) -> Arc<Job> {
+    start_with(win, kind, sources, dest, None)
+}
+
+pub fn start_convert(win: u64, op: crate::convert::Op, sources: Vec<PathBuf>) -> Arc<Job> {
+    start_with(win, JobKind::Convert, sources, None, Some(op))
+}
+
+fn start_with(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, op: Option<crate::convert::Op>) -> Arc<Job> {
     let job = Arc::new(Job {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         win,
@@ -379,6 +401,7 @@ pub fn start(win: u64, kind: JobKind, sources: Vec<PathBuf>, dest: Option<PathBu
         p: Mutex::new(Prog { items: sources.len(), ..Default::default() }),
         sources,
         dest,
+        op,
         cancel: gio::Cancellable::new(),
         state: Mutex::new(State::Running),
         started: Instant::now(),
@@ -489,6 +512,7 @@ fn work(job: Arc<Job>) {
             JobKind::Trash => do_trash(&job),
             JobKind::Delete => do_delete(&job),
             JobKind::Extract => do_extract(&job),
+            JobKind::Convert => do_convert(&job),
         }
     })();
     let st = match r {
@@ -510,6 +534,34 @@ fn work(job: Arc<Job>) {
         JOBS.with(|jobs| jobs.borrow_mut().retain(|x| x.id != j.id));
         (h.finish)(j);
     });
+}
+
+/// Run a conversion per file (or once for merge / combine), with per-run progress folded into the
+/// job's bar. A failure is recorded against that file and the rest carry on.
+fn do_convert(job: &Arc<Job>) -> Result<(), E> {
+    let Some(op) = job.op.clone() else { return Ok(()) };
+    let runs: Vec<Vec<PathBuf>> = if op.whole_batch() { vec![job.sources.clone()] } else { job.sources.iter().map(|s| vec![s.clone()]).collect() };
+    job.p.lock().unwrap().total = runs.len() as u64 * 1000;
+    for (i, srcs) in runs.iter().enumerate() {
+        let base = i as u64 * 1000;
+        let made = guard(job, &srcs[0], || {
+            let progress = |f: f64| {
+                job.p.lock().unwrap().done = base + (f * 1000.0) as u64;
+                tick(job);
+            };
+            crate::convert::run(&op, srcs, &job.cancel, &progress).map_err(|e| match e {
+                crate::convert::Err::Cancelled => E::Cancelled,
+                crate::convert::Err::Msg(m) => E::Msg(m),
+            })
+        })?;
+        let mut p = job.p.lock().unwrap();
+        p.done = base + 1000;
+        if let Some(d) = made {
+            p.results.extend(d.files);
+            p.notes.extend(d.note.map(|n| format!("{}: {n}", file_name(&srcs[0]))));
+        }
+    }
+    Ok(())
 }
 
 fn guard<T>(job: &Arc<Job>, src: &Path, f: impl FnOnce() -> Result<T, E>) -> Result<Option<T>, E> {
@@ -1259,6 +1311,7 @@ mod tests {
             kind: JobKind::Extract,
             sources: vec![PathBuf::from("archive.zip")],
             dest: None,
+            op: None,
             cancel: gio::Cancellable::new(),
             p: Mutex::new(Prog::default()),
             state: Mutex::new(State::Running),
