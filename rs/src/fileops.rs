@@ -1,6 +1,8 @@
 
 use std::cell::RefCell;
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -108,10 +110,13 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst == path {
         return Ok(dst);
     }
-    if exists(&dst) && dst.to_string_lossy().to_lowercase() != path.to_string_lossy().to_lowercase() {
-        return Err(format!("“{new_name}” already exists"));
-    }
-    fs::rename(path, &dst).map_err(|e| io_msg(&e))?;
+    rename_noreplace(path, &dst).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("“{new_name}” already exists")
+        } else {
+            io_msg(&e)
+        }
+    })?;
     Ok(dst)
 }
 
@@ -143,48 +148,107 @@ pub fn create_file(parent_: &Path, name: &str, template: Option<&Path>) -> Resul
     Ok(p)
 }
 
+// A separate existence check followed by rename() can overwrite a file that
+// appears between those calls. Lunar runs on Linux, where RENAME_NOREPLACE
+// rejects the collision in the same operation that performs the rename.
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src = CString::new(src.as_os_str().as_bytes())?;
+    let dst = CString::new(dst.as_os_str().as_bytes())?;
+    let r = unsafe {
+        libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 pub fn bulk_rename(pairs: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    bulk_rename_with(pairs, rename_noreplace)
+}
+
+fn bulk_rename_with(
+    pairs: &[(PathBuf, String)],
+    rename_entry: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    // Validate the provided name before joining; file_name() on a joined
+    // path would silently discard path components.
+    for (_, name) in pairs {
+        if let Some(b) = name_problem(name) {
+            return Err(b);
+        }
+    }
     let plan: Vec<(PathBuf, PathBuf)> =
         pairs.iter().filter(|(o, n)| file_name(o) != *n).map(|(o, n)| (o.clone(), parent(o).join(n))).collect();
-    let mut targets: Vec<&PathBuf> = plan.iter().map(|(_, n)| n).collect();
-    targets.sort();
-    if targets.windows(2).any(|w| w[0] == w[1]) {
+    let olds: std::collections::HashSet<&PathBuf> = plan.iter().map(|(o, _)| o).collect();
+    let targets: std::collections::HashSet<&PathBuf> = plan.iter().map(|(_, n)| n).collect();
+    if olds.len() != plan.len() {
+        return Err("The same file was selected twice".into());
+    }
+    if targets.len() != plan.len() {
         return Err("Two files would get the same name".into());
     }
-    let olds: std::collections::HashSet<&PathBuf> = plan.iter().map(|(o, _)| o).collect();
-    for (_, new) in &plan {
-        if let Some(b) = name_problem(&file_name(new)) {
-            return Err(b);
+    for (old, new) in &plan {
+        if olds.iter().any(|other| *other != old && old.starts_with(other)) {
+            return Err("Can't rename a folder and its contents in the same batch".into());
         }
         if exists(new) && !olds.contains(new) {
             return Err(format!("“{}” already exists", file_name(new)));
         }
     }
+
+    // First move every entry out of the way, so swaps and cycles can work.
+    // Reserve each temporary name with the rename itself rather than
+    // overwriting an existing hidden file or a requested final name.
     let mut stage: Vec<(PathBuf, PathBuf, PathBuf)> = vec![];
-    let mut done = vec![];
-    let res: Result<(), std::io::Error> = (|| {
-        for (i, (old, new)) in plan.iter().enumerate() {
-            let tmp = parent(old).join(format!(".lunar-rename-{}-{i}", std::process::id()));
-            fs::rename(old, &tmp)?;
-            stage.push((tmp, old.clone(), new.clone()));
-        }
-        for (tmp, old, new) in &stage {
-            fs::rename(tmp, new)?;
-            done.push((old.clone(), new.clone()));
-        }
-        Ok(())
-    })();
-    if let Err(e) = res {
-        for (tmp, old, new) in &stage {
-            for src in [new, tmp] {
-                if exists(src) && !exists(old) {
-                    let _ = fs::rename(src, old);
+    let mut placed = 0;
+    let result: Result<(), std::io::Error> = (|| {
+        let mut serial = 0usize;
+        for (old, new) in &plan {
+            loop {
+                let tmp = parent(old).join(format!(".lunar-rename-{}-{serial}", std::process::id()));
+                serial += 1;
+                if olds.contains(&tmp) || targets.contains(&tmp) {
+                    continue;
+                }
+                match rename_entry(old, &tmp) {
+                    Ok(()) => {
+                        stage.push((tmp, old.clone(), new.clone()));
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
                 }
             }
         }
-        return Err(io_msg(&e));
+        for (tmp, _, new) in &stage {
+            rename_entry(tmp, new)?;
+            placed += 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = result {
+        let mut recovery = Vec::new();
+        let mut stranded = std::collections::HashSet::new();
+        // Undo committed targets first. A final name can be another entry's
+        // original name, so restoring originals directly can mix up swaps.
+        for (i, (tmp, old, new)) in stage[..placed].iter().enumerate() {
+            if let Err(err) = rename_entry(new, tmp) {
+                stranded.insert(i);
+                recovery.push(format!("{} (originally {}): {}", new.display(), old.display(), io_msg(&err)));
+            }
+        }
+        for (i, (tmp, old, _)) in stage.iter().enumerate() {
+            if !stranded.contains(&i) {
+                if let Err(err) = rename_entry(tmp, old) {
+                    recovery.push(format!("{} (originally {}): {}", tmp.display(), old.display(), io_msg(&err)));
+                }
+            }
+        }
+        if recovery.is_empty() {
+            return Err(io_msg(&e));
+        }
+        return Err(format!("{}; could not restore these entries: {}", io_msg(&e), recovery.join("; ")));
     }
-    Ok(done)
+    Ok(plan)
 }
 
 #[derive(Default)]
@@ -834,6 +898,16 @@ mod tests {
     }
 
     #[test]
+    fn rename_does_not_overwrite_a_case_distinct_file() {
+        let t = Tmp::new();
+        let a = t.write("readme", "lower");
+        let b = t.write("README", "upper");
+        assert!(rename(&a, "README").is_err());
+        assert_eq!(fs::read_to_string(a).unwrap(), "lower");
+        assert_eq!(fs::read_to_string(b).unwrap(), "upper");
+    }
+
+    #[test]
     fn create() {
         let t = Tmp::new();
         let d = create_folder(&t.0, "new").unwrap();
@@ -862,6 +936,117 @@ mod tests {
         assert!(bulk_rename(&[(a.clone(), "z".into()), (b.clone(), "z".into())]).is_err());
         assert!(bulk_rename(&[(a.clone(), "keep".into())]).is_err());
         assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn bulk_rename_preserves_occupied_staging_name() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        let b = t.write("b", "B");
+        let temporary_name = format!(".lunar-rename-{}-0", std::process::id());
+        let occupied = t.write(&temporary_name, "keep");
+        bulk_rename(&[(a, "b".into()), (b, "a".into())]).unwrap();
+        assert_eq!((t.read("a"), t.read("b")), ("B".into(), "A".into()));
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "keep");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn bulk_rename_can_target_a_name_like_its_temporary_file() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        let b = t.write("b", "B");
+        let temporary_name = format!(".lunar-rename-{}-0", std::process::id());
+        bulk_rename(&[(a, temporary_name.clone()), (b, "a".into())]).unwrap();
+        assert_eq!(t.read(&temporary_name), "A");
+        assert_eq!(t.read("a"), "B");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn bulk_rename_refuses_invalid_name_and_duplicate_source() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        fs::create_dir(t.p("sub")).unwrap();
+        assert!(bulk_rename(&[(a.clone(), "sub/b".into())]).is_err());
+        assert!(bulk_rename(&[(a.clone(), "b".into()), (a, "c".into())]).is_err());
+        assert_eq!(t.read("a"), "A");
+        assert!(!t.p("sub/b").exists());
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn bulk_rename_refuses_nested_sources() {
+        let t = Tmp::new();
+        let a = t.write("d/a", "A");
+        assert!(bulk_rename(&[(t.p("d"), "new".into()), (a, "b".into())]).is_err());
+        assert_eq!(t.read("d/a"), "A");
+    }
+
+    #[test]
+    fn bulk_rename_rolls_back_a_partially_placed_cycle() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        let b = t.write("b", "B");
+        let c = t.write("c", "C");
+        let plan = [(a, "b".into()), (b, "c".into()), (c, "a".into())];
+        let calls = std::cell::Cell::new(0);
+        // Simulate an I/O failure on the second final rename, after all
+        // originals are staged and the first final name has been written.
+        let result = bulk_rename_with(&plan, |src, dst| {
+            let n = calls.get();
+            calls.set(n + 1);
+            if n == 4 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                rename_noreplace(src, dst)
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(t.read("a"), "A");
+        assert_eq!(t.read("b"), "B");
+        assert_eq!(t.read("c"), "C");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn bulk_rename_does_not_overwrite_a_late_arriving_target() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        let b = t.write("b", "B");
+        let plan = [(a, "new-a".into()), (b, "new-b".into())];
+        let result = bulk_rename_with(&plan, |src, dst| {
+            if dst == t.p("new-b") {
+                fs::write(dst, "unrelated")?;
+            }
+            rename_noreplace(src, dst)
+        });
+        assert!(result.is_err());
+        assert_eq!(t.read("a"), "A");
+        assert_eq!(t.read("b"), "B");
+        assert_eq!(t.read("new-b"), "unrelated");
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn bulk_rename_reports_staged_file_if_restore_is_blocked() {
+        let t = Tmp::new();
+        let a = t.write("a", "A");
+        let final_path = t.p("new-a");
+        let staged = t.p(&format!(".lunar-rename-{}-0", std::process::id()));
+        let plan = [(a.clone(), "new-a".into())];
+        let error = bulk_rename_with(&plan, |src, dst| {
+            if dst == final_path {
+                fs::write(&a, "unrelated")?;
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            rename_noreplace(src, dst)
+        }).unwrap_err();
+        assert_eq!(t.read("a"), "unrelated");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "A");
+        assert!(error.contains(&staged.display().to_string()), "{error}");
+        assert!(error.contains(&a.display().to_string()), "{error}");
+        assert!(!final_path.exists());
     }
 
     #[test]
