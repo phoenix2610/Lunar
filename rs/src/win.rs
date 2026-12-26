@@ -2,6 +2,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1376,6 +1377,64 @@ impl Win {
             self.say(&format!("opened {name} in a new tab"), ACC);
             self.header.queue_draw();
         }
+    }
+
+    /// Open a device from the sidebar, mounting it first if necessary.
+    pub fn activate_device(self: &Rc<Self>, key: &Path, new_tab: bool) {
+        let dev = { self.st().devices.iter().find(|d| d.path.as_path() == key).cloned() };
+        let Some(dev) = dev else { return };
+        if dev.mounted {
+            if new_tab {
+                self.open_tab(Some(&dev.path), false, None);
+            } else {
+                self.navigate(&dev.path, true, None);
+            }
+            return;
+        }
+        let source = dev.source.clone();
+        let label = dev.label.clone();
+        self.say(&format!("mounting {label}…"), ACC);
+        let w = SendWeak(self.weak());
+        std::thread::spawn(move || {
+            let res = Command::new("udisksctl")
+                .args(["mount", "-b"])
+                .arg(&source)
+                .stdin(Stdio::null())
+                .output();
+            let (ok, err) = match res {
+                Ok(o) if o.status.success() => (true, String::new()),
+                Ok(o) => (false, String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => (false, e.to_string()),
+            };
+            let target = if ok {
+                model::read_devices().into_iter().find(|d| d.mounted && d.source == source).map(|d| d.path)
+            } else {
+                None
+            };
+            glib::idle_add_once(move || {
+                let w = w;
+                if let Some(w) = w.0.upgrade() {
+                    if !ok {
+                        let msg = if err.is_empty() {
+                            format!("couldn't mount {label}")
+                        } else {
+                            format!("couldn't mount {label}: {err}")
+                        };
+                        w.say(&msg, RED);
+                        return;
+                    }
+                    w.load_places();
+                    if let Some(p) = target {
+                        if new_tab {
+                            w.open_tab(Some(&p), false, None);
+                        } else {
+                            w.navigate(&p, true, None);
+                        }
+                    }
+                    w.say(&format!("{label} mounted"), ACC);
+                }
+            });
+        });
     }
 
     pub fn switch_tab(self: &Rc<Self>, i: i64) {
@@ -3093,7 +3152,39 @@ impl Win {
     pub fn side_menu(self: &Rc<Self>, hit: &Hit, ev: &gdk::EventButton) {
         let m = ctx_menu();
         match hit {
-            Hit::Place(p) | Hit::Bookmark(p) | Hit::Device(p) | Hit::Net(p) => {
+            Hit::Device(p) => {
+                let mounted = self.st().devices.iter().find(|d| d.path.as_path() == p.as_path()).is_some_and(|d| d.mounted);
+                let v = p.clone();
+                m.append(&menu_item(
+                    if mounted { "Open" } else { "Mount" },
+                    Some(if mounted { "folder-open" } else { "drive-harddisk" }),
+                    None,
+                    true,
+                    self.cb(move |w| w.activate_device(&v, false)),
+                ));
+                let v = p.clone();
+                m.append(&menu_item(
+                    if mounted { "Open in New Tab" } else { "Mount in New Tab" },
+                    Some("tab-new"),
+                    None,
+                    true,
+                    self.cb(move |w| w.activate_device(&v, true)),
+                ));
+                if mounted {
+                    let v = p.clone();
+                    m.append(&menu_item("Open in Terminal", Some("utilities-terminal"), None, true, self.cb(move |w| w.term_cd(Some(&v)))));
+                    let v = p.clone();
+                    m.append(&menu_item("Open in New Window", Some("window-new"), None, true, self.cb(move |w| { crate::app::new_window(&w.app, v.clone(), None, None); })));
+                    if p.starts_with("/run/media/") {
+                        let v = p.clone();
+                        m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
+                    }
+                    m.append(&gtk::SeparatorMenuItem::new());
+                    let v = p.clone();
+                    m.append(&menu_item("Properties…", Some("document-properties"), None, true, self.cb(move |w| w.props(vec![v.clone()]))));
+                }
+            }
+            Hit::Place(p) | Hit::Bookmark(p) | Hit::Net(p) => {
                 let v = p.clone();
                 m.append(&menu_item("Open", Some("folder-open"), None, true, self.cb(move |w| w.navigate(&v, true, None))));
                 let v = p.clone();
@@ -3105,10 +3196,6 @@ impl Win {
                 if matches!(hit, Hit::Bookmark(_)) {
                     let v = p.clone();
                     m.append(&menu_item("Unpin from Sidebar", Some("list-remove"), None, true, self.cb(move |w| w.remove_bookmark(&v))));
-                }
-                if matches!(hit, Hit::Device(_)) && p.starts_with("/run/media/") {
-                    let v = p.clone();
-                    m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
                 }
                 m.append(&gtk::SeparatorMenuItem::new());
                 let v = p.clone();
@@ -3254,7 +3341,7 @@ impl Win {
             }
             for d in devices {
                 let p = d.path.clone();
-                m.append(&menu_item(&d.label, Some("drive-harddisk"), None, true, self.cb(move |w| w.navigate(&p, true, None))));
+                m.append(&menu_item(&d.label, Some("drive-harddisk"), None, true, self.cb(move |w| w.activate_device(&p, false))));
             }
             return m;
         };

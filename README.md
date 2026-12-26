@@ -109,7 +109,8 @@ remembers it for that folder.
 - **Your folders**: Desktop, Documents, Downloads (with a count of new downloads), Pictures, Music and
   Videos, plus any pinned folders (GTK bookmarks, shared with other GTK file managers). `Ctrl+D` pins
   the current folder, and right-click unpins it.
-- **This PC** shows your drives with usage bars and free space. Removable drives get an eject button.
+- **This PC** shows your drives with usage bars and free space. Unmounted volumes are listed too and
+  mount when clicked. Removable drives get an eject button.
 - **Network** shows GVfs network mounts, plus Google Drive, WhatsApp and any other cloud or messaging app
   in your launcher. Clicking one opens it in a window of its own beside lunar (see *Run*).
 - **Trash** shows its item count.
