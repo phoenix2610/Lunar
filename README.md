@@ -30,7 +30,13 @@ Mocha, mauve accent), white type, and icons drawn in colour.
   <br><em>Bulk Rename (<code>F2</code> with several files selected): find/replace, numbering and case, with a live preview</em>
 </p>
 
-The screenshots are rendered by lunar itself (`LUNAR_SNAPSHOT`, see [Run](#run)) from a demo home folder.
+| | |
+|---|---|
+| ![Right-click a Markdown file, Convert To, PDF: the PDF appears beside it](docs/screenshots/convert-md-to-pdf.gif) | ![Image Tools, Compress to a Size: a 1.5 MB 4K PNG becomes 297 KB](docs/screenshots/compress-image.gif) |
+| **Convert To**: right-click `Lunar guide.md` › Convert To › PDF, and the PDF lands next to it | **Compress to a Size…**: a 1.5 MB 4K PNG asked to fit 0.3 MB comes out at 297 KB |
+
+The screenshots are rendered by lunar itself (`LUNAR_SNAPSHOT`, see [Run](#run)) from a demo home folder;
+the two clips are recordings of real runs (the compression wait is shown at 4×).
 
 ## Files
 
