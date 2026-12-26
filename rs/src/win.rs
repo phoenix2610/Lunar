@@ -124,6 +124,12 @@ pub struct Virt {
     pub id: u64,
 }
 
+enum HistoryNav {
+    Push,
+    Keep,
+    Visit(i64),
+}
+
 pub struct Tab {
     pub cwd: PathBuf,
     pub all: Vec<Rc<Entry>>,
@@ -168,6 +174,33 @@ impl Tab {
             disk: None,
             keep: None,
             pane: false,
+        }
+    }
+
+    // History can outlive directories (renames, deletion or unmounted devices).
+    // Skip unavailable entries without changing the current cursor.
+    fn history_destination(&self, step: i64) -> Option<(i64, PathBuf)> {
+        let mut pos = self.hpos + step;
+        while (0..self.history.len() as i64).contains(&pos) {
+            let path = &self.history[pos as usize];
+            if path.is_dir() {
+                return Some((pos, path.clone()));
+            }
+            pos += step;
+        }
+        None
+    }
+
+    fn record_navigation(&mut self, path: &Path, history: HistoryNav) {
+        match history {
+            HistoryNav::Push if path != self.cwd || self.history.is_empty() => {
+                let keep = (self.hpos + 1).max(0) as usize;
+                self.history.truncate(keep);
+                self.history.push(path.to_path_buf());
+                self.hpos = self.history.len() as i64 - 1;
+            }
+            HistoryNav::Visit(pos) => self.hpos = pos,
+            _ => {}
         }
     }
 }
@@ -1674,6 +1707,10 @@ impl Win {
     }
 
     pub fn navigate(self: &Rc<Self>, path: &Path, push: bool, select_name: Option<&str>) {
+        self.navigate_with_history(path, if push { HistoryNav::Push } else { HistoryNav::Keep }, select_name);
+    }
+
+    fn navigate_with_history(self: &Rc<Self>, path: &Path, history: HistoryNav, select_name: Option<&str>) {
         let path = if let Ok(rest) = path.strip_prefix("~") { model::home().join(rest) } else { path.to_path_buf() };
         let path = if path.is_absolute() { path } else { std::env::current_dir().unwrap_or_default().join(path) };
         let path = normalize(&path);
@@ -1694,12 +1731,7 @@ impl Win {
             let t = s.tm();
             let prev = t.cwd.clone();
             let fresh = t.history.is_empty();
-            if push && (path != prev || fresh) {
-                let keep = (t.hpos + 1).max(0) as usize;
-                t.history.truncate(keep);
-                t.history.push(path.clone());
-                t.hpos = t.history.len() as i64 - 1;
-            }
+            t.record_navigation(&path, history);
             let mut select_name = select_name.map(str::to_string);
             if select_name.is_none() && !fresh && parent(&prev) == path && prev != path {
                 select_name = Some(file_name(&prev));
@@ -2360,29 +2392,25 @@ impl Win {
             self.exit_virtual(false);
             return;
         }
-        let p = {
-            let mut s = self.st();
-            let t = s.tm();
-            if t.hpos <= 0 {
-                return;
-            }
-            t.hpos -= 1;
-            t.history[t.hpos as usize].clone()
-        };
-        self.navigate(&p, false, None);
+        self.walk_history(-1);
     }
 
     pub fn go_fwd(self: &Rc<Self>) {
-        let p = {
-            let mut s = self.st();
-            let t = s.tm();
-            if t.hpos + 1 >= t.history.len() as i64 {
-                return;
-            }
-            t.hpos += 1;
-            t.history[t.hpos as usize].clone()
+        self.walk_history(1);
+    }
+
+    fn walk_history(self: &Rc<Self>, step: i64) {
+        let (target, has_history) = {
+            let s = self.st();
+            let t = s.t();
+            (t.history_destination(step), (0..t.history.len() as i64).contains(&(t.hpos + step)))
         };
-        self.navigate(&p, false, None);
+        if let Some((pos, path)) = target {
+            // Commit hpos together with cwd after navigate has validated the target.
+            self.navigate_with_history(&path, HistoryNav::Visit(pos), None);
+        } else if has_history {
+            self.say("history folder no longer available", RED);
+        }
     }
 
     pub fn go_up(self: &Rc<Self>) {
@@ -3624,4 +3652,122 @@ fn open_dialogs() -> Vec<gtk::Window> {
         .filter_map(|w| w.downcast::<gtk::Window>().ok())
         .filter(|w| w.is_visible() && (w.is::<gtk::Dialog>() || w.style_context().has_class("lunar-dialog")))
         .collect()
+}
+
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "lunar-history-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&p).unwrap();
+            Self(p)
+        }
+        fn folder(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            fs::create_dir(&p).unwrap();
+            p
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn history_destination_skips_a_deleted_or_replaced_folder() {
+        let t = TestDir::new();
+        let a = t.folder("a");
+        let b = t.folder("b");
+        let c = t.folder("c");
+        let d = t.folder("d");
+        let mut tab = Tab::blank(a.clone());
+        tab.history.extend([b.clone(), c.clone(), d.clone()]);
+        fs::remove_dir(&b).unwrap();
+        fs::remove_dir(&c).unwrap();
+        fs::write(&c, b"not a folder anymore").unwrap();
+
+        assert_eq!(tab.history_destination(1), Some((3, d.clone())));
+        assert_eq!(tab.hpos, 0);
+        tab.record_navigation(&d, HistoryNav::Visit(3));
+        tab.cwd = d.clone();
+        assert_eq!(tab.history_destination(-1), Some((0, a.clone())));
+        assert_eq!(tab.hpos, 3);
+
+        // Temporary unmounts should not erase the entry permanently.
+        fs::create_dir(&b).unwrap();
+        assert_eq!(tab.history_destination(-1), Some((1, b)));
+    }
+
+    #[test]
+    fn all_unavailable_history_keeps_current_cursor() {
+        let t = TestDir::new();
+        let a = t.folder("a");
+        let b = t.folder("b");
+        let mut tab = Tab::blank(a.clone());
+        tab.history.extend([b.clone(), t.0.join("missing")]);
+        fs::remove_dir(b).unwrap();
+
+        assert_eq!(tab.history_destination(1), None);
+        assert_eq!(tab.history_destination(-1), None);
+        assert_eq!(tab.hpos, 0);
+        assert_eq!(tab.cwd, a);
+        let next = t.folder("next");
+        tab.record_navigation(&next, HistoryNav::Push);
+        assert_eq!(tab.history, vec![a, next]);
+        assert_eq!(tab.hpos, 1);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run with xvfb-run cargo test -- --ignored history_window"]
+    fn history_window_keeps_cursor_in_sync_with_visible_folder() {
+        gtk::init().unwrap();
+        let app = gtk::Application::new(None::<&str>, gio::ApplicationFlags::NON_UNIQUE);
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let tmp = TestDir::new();
+        let a = tmp.folder("a");
+        let b = tmp.folder("b");
+        let c = tmp.folder("c");
+        let d = tmp.folder("d");
+
+        let w = Win::new(&app, (a.clone(), None), None);
+        w.navigate(&b, true, None);
+        w.navigate(&c, true, None);
+        w.navigate(&d, true, None);
+        fs::remove_dir(&b).unwrap();
+        fs::remove_dir(&c).unwrap();
+        fs::write(&c, b"not a folder").unwrap();
+
+        let check = |p: &Path, pos| {
+            let s = w.st();
+            let t = s.t();
+            assert_eq!(t.cwd, p);
+            assert_eq!(t.hpos, pos);
+            assert_eq!(t.history[t.hpos as usize], t.cwd);
+        };
+
+        w.go_back();
+        check(&a, 0);
+        w.go_fwd();
+        check(&d, 3);
+        fs::remove_dir(&a).unwrap();
+        w.go_back();
+        check(&d, 3);
+
+        let next = tmp.folder("next");
+        w.navigate(&next, true, None);
+        check(&next, 4);
+        w.go_back();
+        check(&d, 3);
+        unsafe { w.window.destroy() };
+    }
 }
