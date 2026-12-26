@@ -1045,7 +1045,7 @@ impl Win {
                 let dx = ind;
                 pt.glyph(ix + dx, y + 5.0, if d.removable { G_USB } else { G_DISK }, T2, 16.0).vbox(24.0).go();
                 let mut rw = 0.0;
-                if d.removable {
+                if d.removable && d.mounted {
                     let eon = *hover == Some(Hit::Eject(d.path.clone()));
                     if eon {
                         cr.arc(w - 28.0, y + 17.0, 11.0, 0.0, 2.0 * PI);
@@ -1056,8 +1056,14 @@ impl Win {
                     hits.push((Hit::Eject(d.path.clone()), (w - 40.0, y + 5.0, 24.0, 24.0)));
                     rw = 28.0;
                 }
-                let free = format!("{} free", hsize(d.free));
-                let fw = pt.w(&free, 11.0);
+                let note = if !d.mounted {
+                    "unmounted".to_string()
+                } else if !d.removable {
+                    format!("{} free", hsize(d.free))
+                } else {
+                    String::new()
+                };
+                let fw = if note.is_empty() { 0.0 } else { pt.w(&note, 11.0) };
                 pt.text(lx + dx, y + 5.0, &d.label)
                     .px(13.0)
                     .wt(if active { 500 } else { 400 })
@@ -1065,11 +1071,13 @@ impl Win {
                     .maxw(w - lx - dx - 26.0 - rw - fw)
                     .a(if active || on { 1.0 } else { 0.86 })
                     .go();
-                if !d.removable {
-                    pt.text(w - 20.0, y + 5.0, &free).col(T3).px(11.0).right().vbox(24.0).go();
+                if !note.is_empty() {
+                    pt.text(w - 20.0, y + 5.0, &note).col(T3).px(11.0).right().vbox(24.0).go();
                 }
-                let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
-                bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                if d.mounted {
+                    let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
+                    bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                }
                 hits.push((Hit::Device(d.path.clone()), (8.0, y, w - 17.0, rh)));
                 y += rh + 2.0;
             }
