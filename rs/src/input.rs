@@ -541,6 +541,7 @@ impl Win {
         match h {
             Hit::Mode(m) => self.set_mode(m, false),
             Hit::Link => self.toggle_link(),
+            Hit::Update => self.check_updates(),
             Hit::Job(id) => {
                 if let Some(j) = crate::fileops::jobs_for(self.id).into_iter().find(|j| j.id == id) {
                     j.cancel.cancel();
@@ -1189,6 +1190,7 @@ impl Win {
             "F5" if shift => self.send_other(false),
             "F6" if shift => self.send_other(true),
             "F5" => self.refresh(false),
+            "F9" => self.check_updates(),
             "Menu" => self.item_menu(None),
             "F10" if shift => self.item_menu(None),
             "Tab" | "ISO_Left_Tab" if self.split_on.get() => self.focus_pane(1 - self.act.get()),

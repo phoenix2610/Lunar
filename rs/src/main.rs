@@ -10,6 +10,7 @@ mod paint;
 mod sys;
 mod term;
 mod theme;
+mod update;
 mod win;
 
 use std::cell::Cell;

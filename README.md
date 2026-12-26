@@ -77,6 +77,11 @@ window in the running instance. `lunar --service` runs it windowless for D-Bus a
   Results show where each file lives, and `Esc` returns to the folder.
 - **Command bar**: New, then cut, copy, paste, rename and trash, then Sort, View and `⋯` (more). On the
   right are the Split, Terminal and Details toggles.
+- **Updates**: the small status-bar icon next to the view toggles checks GitHub's latest Lunar
+  release in the background on launch (and via `F9` or `⋯` → *Check for Updates…*). A dot appears
+  on it when a newer release is available; clicking downloads the `lunar` binary in a themed dialog
+  with a progress bar, verifies its SHA-256 and replaces the running executable. *Restart Now*
+  relaunches into it.
 - **Split view** (`Ctrl+\`, or Split in the command bar): two folders side by side. Each pane has a title
   with its path, an item count and a `×`; the active one is highlighted and the other's selection goes
   grey. The address bar, sidebar, details pane and status bar follow the active pane. `Tab` or a click
@@ -161,6 +166,7 @@ Click **This PC** or **Network** to collapse the section. Middle-click any entry
 | type · `Esc` | filter · clear | **Terminal** | |
 | `Ctrl+H` | hidden files | `F12` · `F4` | show / hide · `cd` here |
 | `Ctrl+D` | pin folder to the sidebar | `Ctrl+`` · `Tab` | files ⇄ terminal (`Tab` switches pane in split view) |
+| | | `F9` | check for updates |
 | `Ctrl+= / - / 0` | glass tint | `Ctrl+Shift+C / V` | copy / paste (files paste as quoted paths) |
 | | | `Ctrl+Shift+L` | link: files follow terminal `cd` |
 | **Split view** | | | |

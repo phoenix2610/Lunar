@@ -124,6 +124,7 @@ pub fn new_window(app: &gtk::Application, folder: PathBuf, select: Option<String
     let w = Win::new(app, (folder, select), pick);
     SERVICE_HOLD.with(|h| h.borrow_mut().take());
     w.window.present();
+    crate::update::check_on_launch();
     w
 }
 
