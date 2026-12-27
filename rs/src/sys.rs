@@ -21,11 +21,27 @@ pub struct Cfg {
     pub terminal: bool,
     pub views: Vec<(String, String)>,
     pub collapsed: Vec<String>,
+    /// Programs (executable names) whose file dialogs Lunar answers; the rest get the GTK dialog.
+    pub picker_apps: Vec<String>,
+    /// Where the last pick happened.
+    pub pick_dir: Option<String>,
 }
+
+pub const PICKER_APPS: [&str; 6] = ["brave", "chrome", "chromium", "code", "antigravity", "antigravity-ide"];
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { glass: 0.24, hidden: false, link: true, details: true, terminal: false, views: vec![], collapsed: vec![] }
+        Cfg {
+            glass: 0.24,
+            hidden: false,
+            link: true,
+            details: true,
+            terminal: false,
+            views: vec![],
+            collapsed: vec![],
+            picker_apps: PICKER_APPS.iter().map(|s| s.to_string()).collect(),
+            pick_dir: None,
+        }
     }
 }
 
@@ -55,6 +71,10 @@ fn load_cfg() -> Cfg {
     if let Some(serde_json::Value::Array(v)) = d.get("collapsed") {
         c.collapsed = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
     }
+    if let Some(serde_json::Value::Array(v)) = d.get("picker_apps") {
+        c.picker_apps = v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+    }
+    c.pick_dir = d.get("pick_dir").and_then(|v| v.as_str()).map(str::to_string);
     c
 }
 
@@ -81,6 +101,10 @@ pub fn cfg_set(f: impl FnOnce(&mut Cfg)) {
     d.insert("terminal".into(), c.terminal.into());
     d.insert("views".into(), views.into());
     d.insert("collapsed".into(), c.collapsed.clone().into());
+    d.insert("picker_apps".into(), c.picker_apps.clone().into());
+    if let Some(p) = &c.pick_dir {
+        d.insert("pick_dir".into(), p.clone().into());
+    }
     if std::env::var_os("LUNAR_SNAPSHOT").is_some_and(|v| !v.is_empty()) {
         return;
     }

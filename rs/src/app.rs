@@ -33,6 +33,7 @@ fn bytes_arg(v: &glib::Variant) -> Option<PathBuf> {
 }
 
 pub fn run() -> glib::ExitCode {
+    crate::portal::own_name(); // first: see the note there
     let app = gtk::Application::new(Some("org.lunar.Lunar"), gio::ApplicationFlags::HANDLES_OPEN);
     app.add_main_option("service", glib::Char::from(0), glib::OptionFlags::NONE, glib::OptionArg::None, "Run in the background, answering org.freedesktop.FileManager1", None);
     app.add_main_option(
@@ -145,12 +146,25 @@ fn quit_cleanly_on_signals(app: &gtk::Application) {
     }
 }
 
-fn open_picker(app: &gtk::Application, out: PathBuf, start: PathBuf) {
-    let start = if start.is_dir() { start } else { model::home() };
-    new_window(app, start, None, Some(out));
+pub fn app() -> Option<gtk::Application> {
+    APP.with(|a| a.borrow().clone())
 }
 
-pub fn new_window(app: &gtk::Application, folder: PathBuf, select: Option<String>, pick: Option<PathBuf>) -> Rc<Win> {
+/// `--pick-folder FILE`: choose a folder and write its path to FILE (nothing, if cancelled).
+fn open_picker(app: &gtk::Application, out: PathBuf, start: PathBuf) {
+    let start = if start.is_dir() { start } else { model::home() };
+    let done = Box::new(move |picked: Option<crate::picker::Picked>| {
+        let text = picked.and_then(|p| p.paths.into_iter().next()).map(|p| p.display().to_string()).unwrap_or_default();
+        let tmp = PathBuf::from(format!("{}.tmp", out.display()));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &out);
+        }
+    });
+    let pick = crate::picker::Pick::new(crate::picker::Mode::Folder, "Choose a folder to open in cide", Some("Choose"), vec![], 0, done);
+    new_window(app, start, None, Some(pick));
+}
+
+pub fn new_window(app: &gtk::Application, folder: PathBuf, select: Option<String>, pick: Option<Rc<crate::picker::Pick>>) -> Rc<Win> {
     let w = Win::new(app, (folder, select), pick);
     SERVICE_HOLD.with(|h| h.borrow_mut().take());
     w.window.present();

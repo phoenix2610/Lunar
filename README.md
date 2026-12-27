@@ -47,7 +47,7 @@ lunar is written in Rust. The launcher (`lunar`) runs the release build, `rs/tar
 | `rs/` | the app (GTK3, gtk-rs): `cargo build --release` → `rs/target/release/lunar`; `cargo test` runs the tests. Cargo lives in `~/.cargo/bin` |
 | `rs/icon_section/icons/` | language and tool logos from [devicon](https://github.com/devicons/devicon) (MIT, licence beside them), compiled into the binary. `rs/src/iconic.rs` says which file or folder gets which logo; to add one, map it there and rerun `python3 -I rs/tools/devicon-sync.py <devicon checkout>` (its header has the clone command) |
 | `lunar` | the launcher: runs the release build, and says how to build it if it's missing |
-| `install.sh` | make lunar the default file manager (`--uninstall` hands it back) |
+| `install.sh` | make lunar the default file manager (`--uninstall` hands it back); `--picker` makes it the file picker too (`--no-picker` undoes it) |
 
 ## The palette
 
@@ -71,6 +71,29 @@ lunar is one process with any number of windows: launching it again — or `Ctrl
 window in the running instance. `lunar --service` runs it windowless for D-Bus activation.
 `lunar --pick-folder OUT [--pick-start DIR]` opens a window with a *Choose* bar and writes the chosen folder
 (or nothing, if closed) to the file `OUT` — cide's Ctrl+K Ctrl+O uses it as its folder chooser.
+
+## File picker
+
+`./install.sh --picker` makes lunar the "Open file" / "Save as" / "Choose folder" dialog for the apps
+listed in `picker_apps` in `~/.config/lunar.json`. By default that's Brave, Chrome, Chromium, VS Code
+and Antigravity. Every other app keeps the GTK dialog: lunar passes those requests to it unchanged.
+The picker is a normal lunar window with a bar along the bottom, so search, Recent, the sidebar and
+the views all work in it.
+
+- **Open**: double-click or `Enter` picks a file; `Ctrl`/`Shift`-click picks several, then
+  `Ctrl+Enter` or *Open*. An upload that doesn't name a start folder opens on Recent.
+- **Save**: type a name (the stem comes pre-selected), then `Enter`. A name that already exists asks
+  before replacing. Typing a folder name enters that folder.
+- **Folder**: open the folder, then `Ctrl+Enter` or *Choose*.
+- The site's file types appear as a drop-down when there's more than one. `Esc` cancels.
+  The next picker starts in the folder you last picked from.
+
+How it works: xdg-desktop-portal sends file dialogs to one backend. `--picker` adds a `lunar.portal`
+backend for FileChooser only (in `~/.local/share/xdg-desktop-portal/portals`, with a systemd drop-in
+pointing the portal at that folder), plus `~/.config/xdg-desktop-portal/<desktop>-portals.conf`, then
+restarts the portal. lunar tells the apps apart by the program behind each request. Apps that were
+already open may need a restart before they show the new picker. On Hyprland, a `lunar-picker` window
+rule (title ends in "— Lunar") floats pickers centred at 1240×780.
 
 ## Layout
 

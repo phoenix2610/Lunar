@@ -9,6 +9,8 @@ mod input;
 mod media;
 mod model;
 mod paint;
+mod picker;
+mod portal;
 mod sys;
 mod term;
 mod theme;

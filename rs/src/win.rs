@@ -267,7 +267,7 @@ pub struct S {
     pub pv_w: i32,
     pub side_w: i32,
     pub split_done: bool,
-    pub pick_out: Option<PathBuf>,
+    pub pick: Option<Rc<crate::picker::Pick>>,
     pub user: String,
     pub canvas_focus: bool,
     pub other: Option<PaneView>,
@@ -359,10 +359,15 @@ impl S {
     }
     pub fn rebuild(&mut self, keep: Option<&str>, select: bool) {
         let hidden = cfg_get(|c| c.hidden);
+        let pick = self.pick.clone();
         let t = self.tm();
         let f = t.filter.to_lowercase();
         let items: Vec<Rc<Entry>> =
             t.all.iter().filter(|e| (hidden || !e.hidden) && (f.is_empty() || e.name.to_lowercase().contains(&f))).cloned().collect();
+        let items: Vec<Rc<Entry>> = match &pick {
+            Some(p) => items.into_iter().filter(|e| p.shows(e)).collect(),
+            None => items,
+        };
         let (k, rev) = (t.sort_key, t.sort_rev);
         let name = |a: &Entry, b: &Entry| model::natural_cmp(&a.name, &b.name);
         let cmp = |a: &Rc<Entry>, b: &Rc<Entry>, dirs: bool| -> std::cmp::Ordering {
@@ -801,9 +806,10 @@ impl Win {
         })
     }
 
-    pub fn new(app: &gtk::Application, start: (PathBuf, Option<String>), pick: Option<PathBuf>) -> Rc<Win> {
+    pub fn new(app: &gtk::Application, start: (PathBuf, Option<String>), pick: Option<Rc<crate::picker::Pick>>) -> Rc<Win> {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
-        window.set_title("lunar");
+        // A picker's title ends in "— Lunar" so the compositor can float it like a dialog.
+        window.set_title(&pick.as_ref().map(|p| format!("{} — Lunar", p.title)).unwrap_or_else(|| "lunar".into()));
         window.set_application(Some(app));
         window.style_context().add_class("lunar");
         let snap = std::env::var("LUNAR_SNAPSHOT").ok().filter(|s| !s.is_empty());
@@ -811,7 +817,7 @@ impl Win {
             let (a, b) = s.split_once('x')?;
             Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?))
         });
-        let (dw, dh) = size.unwrap_or((1600, 940));
+        let (dw, dh) = size.unwrap_or(if pick.is_some() { (1240, 780) } else { (1600, 940) });
         window.set_default_size(dw, dh);
         if snap.is_some() {
             window.set_decorated(false);
@@ -970,7 +976,7 @@ impl Win {
                 pv_w: -1,
                 side_w: -1,
                 split_done: false,
-                pick_out: pick.clone(),
+                pick: pick.clone(),
                 user,
                 canvas_focus: false,
                 other: None,
@@ -1022,10 +1028,10 @@ impl Win {
         body.pack_start(&w.preview.da, false, false, 0);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.pack_start(&head, false, false, 0);
+        root.pack_start(&body, true, true, 0);
         if pick.is_some() {
             root.pack_start(&w.pick_bar(), false, false, 0);
         }
-        root.pack_start(&body, true, true, 0);
         root.pack_start(&w.status.da, false, false, 0);
         w.window.add(&root);
 
@@ -1054,7 +1060,7 @@ impl Win {
         w.every(6000, |w| w.refresh_badges());
         w.every(700, |w| w.poll_term());
         w.window.show_all();
-        if cfg_get(|c| c.terminal) {
+        if cfg_get(|c| c.terminal) && pick.is_none() {
             w.term.ensure();
         } else {
             w.term.panel.hide();
@@ -1067,6 +1073,13 @@ impl Win {
             });
         }
         w.cv().grab_focus();
+        // Saving starts in the name field, the name (without extension) selected to type over.
+        let name = w.st().pick.as_ref().and_then(|p| p.name.borrow().clone());
+        if let Some(e) = name {
+            let t = e.text().to_string();
+            e.grab_focus();
+            e.select_region(0, crate::fileops::split_ext(&t).0.chars().count() as i32);
+        }
         if let Some(path) = snap {
             let ww = w.weak();
             glib::timeout_add_local_once(Duration::from_millis(900), move || {
@@ -1100,7 +1113,10 @@ impl Win {
         if !self.alive.replace(false) {
             return;
         }
-        self.pick_write("");
+        let pick = self.st().pick.clone();
+        if let Some(p) = pick {
+            p.finish(None); // closed without choosing: cancelled
+        }
         media::unlisten(self.id);
         if let Some(sig) = self.clip_sig.borrow_mut().take() {
             gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).disconnect(sig);
@@ -1862,15 +1878,43 @@ impl Win {
         self.status.queue_draw();
     }
 
+    /// The picker's action bar, under the file view: what's being asked, the file-type filter,
+    /// the name field when saving, Cancel and the accept button.
     fn pick_bar(self: &Rc<Self>) -> gtk::Box {
+        use crate::picker::Mode;
+        let pick = self.st().pick.clone().expect("pick bar without a pick");
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         bar.style_context().add_class("lunar-pick");
         bar.set_margin_start(14);
         bar.set_margin_end(14);
+        bar.set_margin_top(6);
         bar.set_margin_bottom(4);
-        let title = gtk::Label::new(Some("Choose a folder to open in cide"));
-        let hint = gtk::Label::new(Some("open it or select it, then Choose  ·  Ctrl+Enter"));
+        let title = gtk::Label::new(Some(&pick.title));
+        title.style_context().add_class("title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_xalign(0.0);
+        let hint = match &pick.mode {
+            Mode::Open { multiple: true } => "double-click to pick · Ctrl/Shift-click for several",
+            Mode::Open { .. } => "double-click or Enter to pick",
+            Mode::Folder => "open or select a folder · Ctrl+Enter",
+            Mode::Save { .. } => "",
+            Mode::SaveFiles { names } if names.len() == 1 => "open the folder to save into",
+            Mode::SaveFiles { .. } => "open the folder to save them into",
+        };
+        let hint = gtk::Label::new(Some(hint));
         hint.style_context().add_class("dim");
+        hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        bar.pack_start(&title, false, false, 0);
+        bar.pack_start(&hint, false, false, 0);
+
+        let ok = gtk::Button::with_label(&pick.accept);
+        ok.style_context().add_class("suggested-action");
+        let w = self.weak();
+        ok.connect_clicked(move |_| {
+            if let Some(w) = w.upgrade() {
+                w.pick_choose(None);
+            }
+        });
         let cancel = gtk::Button::with_label("Cancel");
         let w = self.weak();
         cancel.connect_clicked(move |_| {
@@ -1878,42 +1922,104 @@ impl Win {
                 unsafe { w.window.destroy() };
             }
         });
-        let ok = gtk::Button::with_label("Choose");
-        ok.style_context().add_class("suggested-action");
-        let w = self.weak();
-        ok.connect_clicked(move |_| {
-            if let Some(w) = w.upgrade() {
-                w.pick_choose();
-            }
-        });
-        bar.pack_start(&title, false, false, 0);
-        bar.pack_start(&hint, false, false, 0);
         bar.pack_end(&ok, false, false, 0);
         bar.pack_end(&cancel, false, false, 0);
+
+        if let Mode::Save { name } = &pick.mode {
+            let entry = gtk::Entry::new();
+            entry.set_text(name);
+            entry.set_width_chars(34);
+            entry.set_placeholder_text(Some("File name"));
+            let w = self.weak();
+            entry.connect_activate(move |_| {
+                if let Some(w) = w.upgrade() {
+                    w.pick_choose(None);
+                }
+            });
+            bar.pack_end(&entry, false, false, 0);
+            bar.pack_end(&gtk::Label::new(Some("Name")), false, false, 0);
+            *pick.name.borrow_mut() = Some(entry);
+        }
+        if pick.filters.len() > 1 {
+            let combo = gtk::ComboBoxText::new();
+            for f in &pick.filters {
+                combo.append_text(&f.name);
+            }
+            combo.set_active(Some(pick.current.get() as u32));
+            let w = self.weak();
+            combo.connect_changed(move |c| {
+                let (Some(w), Some(i)) = (w.upgrade(), c.active()) else { return };
+                if let Some(p) = w.st().pick.clone() {
+                    p.current.set(i as usize);
+                }
+                w.st().rebuild(None, false);
+                w.redraw();
+            });
+            bar.pack_end(&combo, false, false, 0);
+        } else if let Some(f) = pick.filters.first() {
+            let only = gtk::Label::new(Some(&f.name));
+            only.style_context().add_class("dim");
+            bar.pack_end(&only, false, false, 0);
+        }
         bar.show_all();
         bar
     }
 
-    pub fn pick_choose(&self) {
-        let path = {
-            let s = self.st();
-            let sel = s.selection();
-            if sel.len() == 1 && sel[0].is_dir { sel[0].path.clone() } else { s.t().cwd.clone() }
-        };
-        if !path.is_dir() {
-            self.say("Open a folder first", RED);
-            return;
-        }
-        self.pick_write(&path.display().to_string());
-        unsafe { self.window.destroy() };
+    /// Whether the Save name field has the keyboard (then keys belong to it, not the file view).
+    pub fn pick_typing(&self) -> bool {
+        let p = self.st().pick.clone();
+        p.and_then(|p| p.name.borrow().clone()).is_some_and(|e| e.has_focus())
     }
 
-    fn pick_write(&self, text: &str) {
-        let Some(out) = self.st().pick_out.take() else { return };
-        let tmp = PathBuf::from(format!("{}.tmp", out.display()));
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &out);
+    /// Open / Save / Select: answer with the selection (or `picked`, the files just double-clicked),
+    /// go into a folder, or say what's missing.
+    pub fn pick_choose(self: &Rc<Self>, picked: Option<Vec<Rc<Entry>>>) {
+        use crate::picker::{choose, Choice, Mode, Picked};
+        let Some(pick) = self.st().pick.clone() else { return };
+        let clicked = picked.is_some();
+        let (cwd, sel) = {
+            let s = self.st();
+            let cwd = s.t().virt.is_none().then(|| s.t().cwd.clone());
+            let sel: Vec<(PathBuf, bool)> = picked.unwrap_or_else(|| s.selection()).iter().map(|e| (e.path.clone(), e.is_dir)).collect();
+            (cwd, sel)
+        };
+        // Save: a file clicked in the list stands for its name.
+        if let (true, Mode::Save { .. }, [(p, false)]) = (clicked, &pick.mode, sel.as_slice()) {
+            if let Some(e) = pick.name.borrow().as_ref() {
+                e.set_text(&file_name(p));
+            }
         }
+        let typed = pick.name.borrow().as_ref().map(|e| e.text().to_string()).unwrap_or_default();
+        let sel = if matches!(pick.mode, Mode::Save { .. }) { vec![] } else { sel };
+        let paths = match choose(&pick.mode, cwd.as_deref(), &sel, &typed) {
+            Choice::Done(p) => p,
+            Choice::Enter(dir) => {
+                if let (Mode::Save { .. }, Some(e)) = (&pick.mode, pick.name.borrow().as_ref()) {
+                    if typed.trim() == file_name(&dir) || typed.contains('/') {
+                        e.set_text(""); // typed a folder's name: go in, then name the file
+                    }
+                }
+                self.navigate(&dir, true, None);
+                return;
+            }
+            Choice::Confirm(paths, taken) => {
+                let what = if taken.len() == 1 { format!("“{}” already exists", file_name(&taken[0])) } else { format!("{} of these files already exist", taken.len()) };
+                let ok = dialogs::confirm(Some(&self.window), "Replace?", &format!("{what}. Replace it?"), "Replace", true, Some(&format!("in {}", crate::model::pretty(&parent(&taken[0])))));
+                if !ok {
+                    return;
+                }
+                paths
+            }
+            Choice::Problem(m) => {
+                self.say(&m, RED);
+                return;
+            }
+        };
+        if let Some(dir) = cwd.or_else(|| paths.first().map(|p| parent(p))) {
+            cfg_set(|c| c.pick_dir = Some(dir.display().to_string()));
+        }
+        pick.finish(Some(Picked { paths, filter: pick.filter_index() }));
+        unsafe { self.window.destroy() };
     }
 
     pub fn run_search(self: &Rc<Self>, q: &str) {
@@ -2221,6 +2327,13 @@ impl Win {
         }
         if entries.len() == 1 && entries[0].is_dir {
             self.navigate(&entries[0].path.clone(), true, None);
+            return;
+        }
+        // In a picker, double-click / Enter on files picks them instead of opening them.
+        if self.st().pick.is_some() {
+            if entries.iter().any(|e| !e.is_dir) {
+                self.pick_choose(Some(entries));
+            }
             return;
         }
         if entries.iter().all(|e| !e.is_dir && archive::is_archive(&e.path)) {

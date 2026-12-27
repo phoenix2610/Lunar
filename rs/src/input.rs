@@ -1054,9 +1054,18 @@ impl Win {
         let ctrl = st.contains(gdk::ModifierType::CONTROL_MASK);
         let alt = st.contains(gdk::ModifierType::MOD1_MASK);
         let shift = st.contains(gdk::ModifierType::SHIFT_MASK);
-        if self.st().pick_out.is_some() && ctrl && (name == "Return" || name == "KP_Enter") {
-            self.pick_choose();
-            return true;
+        if self.st().pick.is_some() {
+            if ctrl && (name == "Return" || name == "KP_Enter") {
+                self.pick_choose(None);
+                return true;
+            }
+            if name == "Escape" && (self.pick_typing() || (self.search.text().is_empty() && self.st().t().sel.is_empty())) {
+                unsafe { self.window.destroy() }; // Esc with nothing to clear: cancel the picker
+                return true;
+            }
+            if self.pick_typing() {
+                return false; // the name field gets its keys (Enter there saves)
+            }
         }
         if self.loc.has_focus() || self.search.has_focus() {
             return false;
