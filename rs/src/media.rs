@@ -229,14 +229,166 @@ fn run_quiet(cmd: &mut Command, secs: u64) -> bool {
     }
 }
 
-pub fn fd_thumb(path: &Path, mtime: i64, flavors: &[&str]) -> Option<PathBuf> {
-    let h = md5(model::uri(path).as_bytes());
+#[cfg(test)]
+mod freedesktop_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    use gtk::gdk_pixbuf::Colorspace;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        dir: PathBuf,
+        path: PathBuf,
+        uri: String,
+        mtime: i64,
+        size: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!("lunar-fd-thumb-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("original with spaces.pdf");
+            fs::write(&path, b"source").unwrap();
+            let original = fs::metadata(&path).unwrap();
+            let uri = model::uri(&path);
+            Self { dir, path, uri, mtime: original.mtime(), size: original.len() }
+        }
+
+        fn cache_path(&self, flavor: &str) -> PathBuf {
+            let base = self.dir.join(flavor);
+            fs::create_dir_all(&base).unwrap();
+            base.join(format!("{}.png", md5(self.uri.as_bytes())))
+        }
+
+        fn thumbnail(&self, flavor: &str, color: u32, uri: Option<&str>, mtime: Option<&str>, size: Option<&str>) {
+            let pb = Pixbuf::new(Colorspace::Rgb, false, 8, 32, 24).unwrap();
+            pb.fill(color);
+            let mut options = Vec::new();
+            if let Some(uri) = uri { options.push(("tEXt::Thumb::URI", uri)); }
+            if let Some(mtime) = mtime { options.push(("tEXt::Thumb::MTime", mtime)); }
+            if let Some(size) = size { options.push(("tEXt::Thumb::Size", size)); }
+            pb.savev(self.cache_path(flavor), "png", &options).unwrap();
+        }
+
+        fn valid(&self, flavor: &str, color: u32) {
+            self.thumbnail(flavor, color, Some(&self.uri), Some(&self.mtime.to_string()), Some(&self.size.to_string()));
+        }
+
+        fn lookup(&self, flavors: &[&str]) -> Option<Pixbuf> {
+            fd_thumb_from(&self.dir, &self.path, self.mtime, flavors, 16)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn valid_thumbnail_is_scaled_and_loaded() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        let pb = f.lookup(&["large"]).unwrap();
+        assert_eq!((pb.width(), pb.height()), (16, 12));
+        assert_eq!(&pb.read_pixel_bytes()[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn accepts_valid_thumbnail_even_if_cache_file_timestamp_is_older() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        let file = fs::File::open(f.cache_path("large")).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))).unwrap();
+        assert!(f.lookup(&["large"]).is_some());
+    }
+
+    #[test]
+    fn rejects_newly_written_thumbnail_for_old_or_newer_original_version() {
+        let f = Fixture::new();
+        for mtime in [f.mtime - 10, f.mtime + 10] {
+            f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime.to_string()), None);
+            assert!(f.lookup(&["large"]).is_none());
+        }
+    }
+
+    #[test]
+    fn requires_matching_uri_and_mtime() {
+        let f = Fixture::new();
+        let mtime = f.mtime.to_string();
+        f.thumbnail("large", 0xff0000ff, Some("file:///other.pdf"), Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, None, Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), None, None);
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some("invalid"), None);
+        assert!(f.lookup(&["large"]).is_none());
+    }
+
+    #[test]
+    fn checks_original_size_when_present() {
+        let f = Fixture::new();
+        let mtime = f.mtime.to_string();
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("123"));
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), Some("invalid"));
+        assert!(f.lookup(&["large"]).is_none());
+        f.thumbnail("large", 0xff0000ff, Some(&f.uri), Some(&mtime), None);
+        assert!(f.lookup(&["large"]).is_some());
+    }
+
+    #[test]
+    fn skips_stale_and_corrupt_higher_resolution_caches() {
+        let f = Fixture::new();
+        f.thumbnail("x-large", 0xff0000ff, Some(&f.uri), Some(&(f.mtime - 10).to_string()), None);
+        f.valid("normal", 0x00ff00ff);
+        fs::write(f.cache_path("large"), b"not a PNG").unwrap();
+        let pb = f.lookup(&["x-large", "large", "normal"]).unwrap();
+        assert_eq!(&pb.read_pixel_bytes()[..3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn does_not_use_thumbnail_after_original_is_removed() {
+        let f = Fixture::new();
+        f.valid("large", 0xff0000ff);
+        fs::remove_file(&f.path).unwrap();
+        assert!(f.lookup(&["large"]).is_none());
+    }
+}
+
+pub fn fd_thumb(path: &Path, mtime: i64, flavors: &[&str], px: i32) -> Option<Decoded> {
     let base = glib::user_cache_dir().join("thumbnails");
+    fd_thumb_from(&base, path, mtime, flavors, px).as_ref().map(decode)
+}
+
+fn fd_thumb_from(base: &Path, path: &Path, mtime: i64, flavors: &[&str], px: i32) -> Option<Pixbuf> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // The global thumbnail cache must not expose previews of unreadable originals.
+    // Open nonblocking so an entry replaced by a FIFO does not stall this worker.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()?;
+    let original = file.metadata().ok()?;
+    if !original.is_file() || original.mtime() != mtime {
+        return None;
+    }
+    let uri = model::uri(path);
+    let h = md5(uri.as_bytes());
     flavors.iter().find_map(|f| {
         let p = base.join(f).join(format!("{h}.png"));
-        let m = std::fs::metadata(&p).ok()?.modified().ok()?;
-        let t = m.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-        (t >= mtime - 1).then_some(p)
+        let pb = load_scaled(&p, px)?;
+        // The PNG's own filesystem timestamp says when it was written, not
+        // which version of the original it represents. Check the embedded
+        // attributes required by the Freedesktop Thumbnail Managing Standard.
+        let matches_uri = pb.option("tEXt::Thumb::URI").as_deref() == Some(uri.as_str());
+        let matches_mtime = pb.option("tEXt::Thumb::MTime").and_then(|s| s.parse::<i64>().ok()) == Some(mtime);
+        let matches_size = pb.option("tEXt::Thumb::Size").map_or(true, |s| s.parse::<u64>().ok() == Some(original.len()));
+        (matches_uri && matches_mtime && matches_size).then_some(pb)
     })
 }
 
@@ -305,18 +457,18 @@ pub fn thumb(path: &Path, mtime: i64, kind: Kind, mime: Option<&str>) -> Option<
         let (p, kk) = (path.to_path_buf(), k.clone());
         POOL.with(|pool| {
             pool.submit(Box::new(move || {
-                let mut pb = None;
-                let src = if kind == Kind::Video { video_frame(&p, mtime, &tools) } else { None };
-                let src = src.or_else(|| {
-                    let fl: &[&str] = if kind == Kind::Img { &["x-large", "large"] } else { &["x-large", "large", "normal"] };
-                    fd_thumb(&p, mtime, fl)
-                });
-                if let Some(s) = src {
-                    pb = load_scaled(&s, PIC_PX);
-                } else if kind == Kind::Img {
-                    pb = load_scaled(&p, PIC_PX).map(|b| b.apply_embedded_orientation().unwrap_or(b));
+                let fl: &[&str] = if kind == Kind::Img { &["x-large", "large"] } else { &["x-large", "large", "normal"] };
+                let mut d = if kind == Kind::Video {
+                    video_frame(&p, mtime, &tools).and_then(|s| load_scaled(&s, PIC_PX)).as_ref().map(decode)
+                } else {
+                    None
+                };
+                if d.is_none() {
+                    d = fd_thumb(&p, mtime, fl, PIC_PX);
                 }
-                let d = pb.as_ref().map(decode);
+                if d.is_none() && kind == Kind::Img {
+                    d = load_scaled(&p, PIC_PX).map(|b| b.apply_embedded_orientation().unwrap_or(b)).as_ref().map(decode);
+                }
                 glib::idle_add_once(move || thumb_done(kk, kind, d));
             }))
         });
