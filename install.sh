@@ -17,7 +17,6 @@ STATE="$CONF/lunar/previous-file-manager"
 PORTALS="$DATA/xdg-desktop-portal/portals"
 DROPIN="$CONF/systemd/user/xdg-desktop-portal.service.d/lunar-picker.conf"
 DESK="$(printf '%s' "${XDG_CURRENT_DESKTOP:-hyprland}" | cut -d: -f1 | tr '[:upper:]' '[:lower:]')"
-PCONF="$CONF/xdg-desktop-portal/$DESK-portals.conf"
 PSERVICE="$DBUS/org.freedesktop.impl.portal.desktop.lunar.service"
 
 restart_portal() {
@@ -25,9 +24,27 @@ restart_portal() {
     systemctl --user restart xdg-desktop-portal.service 2>/dev/null || true
 }
 
+# Earlier versions wrote the routing to ~/.config/xdg-desktop-portal, which the portal ignores once
+# XDG_DESKTOP_PORTAL_DIR is set. Put back whatever was there before.
+undo_old_conf() {
+    local f
+    for f in "$CONF/xdg-desktop-portal/$DESK-portals.conf" "$CONF/xdg-desktop-portal/portals.conf"; do
+        if [[ -f "$f.lunar-made" ]]; then
+            rm -f "$f" "$f.lunar-made"
+        elif [[ -f "$f.lunar-bak" ]]; then
+            mv "$f.lunar-bak" "$f"
+        elif [[ -f "$f" ]]; then
+            sed -i '/^org\.freedesktop\.impl\.portal\.FileChooser=lunar$/d' "$f"
+        fi
+    done
+    rmdir "$CONF/xdg-desktop-portal" 2>/dev/null || true
+}
+
 if [[ "${1:-}" == "--picker" ]]; then
-    mkdir -p "$PORTALS" "$(dirname "$DROPIN")" "$(dirname "$PCONF")" "$DBUS"
-    # The portal reads backends from one folder: the system's, plus lunar's.
+    undo_old_conf
+    mkdir -p "$PORTALS" "$(dirname "$DROPIN")" "$DBUS"
+    # With XDG_DESKTOP_PORTAL_DIR set, the portal reads backends AND its config from that one
+    # folder only: the system's backends, plus lunar's.
     for f in /usr/share/xdg-desktop-portal/portals/*.portal; do
         ln -sf "$f" "$PORTALS/"
     done
@@ -35,19 +52,20 @@ if [[ "${1:-}" == "--picker" ]]; then
         > "$PORTALS/lunar.portal"
     printf '[Service]\nEnvironment=XDG_DESKTOP_PORTAL_DIR=%s\n' "$PORTALS" > "$DROPIN"
     printf '[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.lunar\nExec=%s/lunar --service\n' "$HERE" > "$PSERVICE"
-    # Route FileChooser to lunar; keep everything else as the desktop had it.
-    if [[ -f "$PCONF" ]]; then
-        [[ -f "$PCONF.lunar-bak" ]] || cp "$PCONF" "$PCONF.lunar-bak"
-        sed -i '/^org\.freedesktop\.impl\.portal\.FileChooser=/d' "$PCONF"
-        grep -q '^\[preferred\]' "$PCONF" || printf '[preferred]\n' >> "$PCONF"
-        sed -i '/^\[preferred\]/a org.freedesktop.impl.portal.FileChooser=lunar' "$PCONF"
-    else
-        base="/usr/share/xdg-desktop-portal/$DESK-portals.conf"
-        if [[ -f "$base" ]]; then cp "$base" "$PCONF"; else printf '[preferred]\ndefault=gtk\n' > "$PCONF"; fi
-        grep -q '^\[preferred\]' "$PCONF" || printf '[preferred]\n' >> "$PCONF"
-        sed -i '/^\[preferred\]/a org.freedesktop.impl.portal.FileChooser=lunar' "$PCONF"
-        touch "$PCONF.lunar-made"
-    fi
+    # Route FileChooser to lunar; keep everything else as the desktop had it (your own config first).
+    base=""
+    for f in "$CONF/xdg-desktop-portal/$DESK-portals.conf" "/usr/share/xdg-desktop-portal/$DESK-portals.conf"; do
+        [[ -f "$f" ]] && { base="$f"; break; }
+    done
+    conf="$PORTALS/$DESK-portals.conf"
+    if [[ -n "$base" ]]; then cp "$base" "$conf"; else printf '[preferred]\ndefault=gtk\n' > "$conf"; fi
+    [[ -z "$(tail -c1 "$conf")" ]] || echo >> "$conf"
+    sed -i '/^org\.freedesktop\.impl\.portal\.FileChooser=/d' "$conf"
+    grep -q '^\[preferred\]' "$conf" || printf '[preferred]\n' >> "$conf"
+    sed -i '/^\[preferred\]/a org.freedesktop.impl.portal.FileChooser=lunar' "$conf"
+    # At login the portal can start before the compositor has told systemd which desktop this is;
+    # it then skips $DESK-portals.conf and reads plain portals.conf. Same routing there.
+    cp "$conf" "$PORTALS/portals.conf"
     restart_portal
     echo "lunar now answers file dialogs for: $(python3 -c 'import json,sys
 try: print(", ".join(json.load(open(sys.argv[1])).get("picker_apps") or []) or "the default apps")
@@ -58,16 +76,10 @@ except Exception: print("Brave, Chrome, Chromium, VS Code, Antigravity")' "$CONF
 fi
 
 if [[ "${1:-}" == "--no-picker" ]]; then
-    rm -f "$DROPIN" "$PSERVICE" "$PORTALS/lunar.portal"
+    rm -f "$DROPIN" "$PSERVICE" "$PORTALS/lunar.portal" "$PORTALS/$DESK-portals.conf" "$PORTALS/portals.conf"
     find "$PORTALS" -maxdepth 1 -type l -name '*.portal' -delete 2>/dev/null || true
     rmdir "$PORTALS" 2>/dev/null || true
-    if [[ -f "$PCONF.lunar-made" ]]; then
-        rm -f "$PCONF" "$PCONF.lunar-made"
-    elif [[ -f "$PCONF.lunar-bak" ]]; then
-        mv "$PCONF.lunar-bak" "$PCONF"
-    elif [[ -f "$PCONF" ]]; then
-        sed -i '/^org\.freedesktop\.impl\.portal\.FileChooser=lunar$/d' "$PCONF"
-    fi
+    undo_old_conf
     restart_portal
     echo "File dialogs are back to the system default."
     exit 0

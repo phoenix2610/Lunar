@@ -89,10 +89,12 @@ the views all work in it.
   The next picker starts in the folder you last picked from.
 
 How it works: xdg-desktop-portal sends file dialogs to one backend. `--picker` adds a `lunar.portal`
-backend for FileChooser only (in `~/.local/share/xdg-desktop-portal/portals`, with a systemd drop-in
-pointing the portal at that folder), plus `~/.config/xdg-desktop-portal/<desktop>-portals.conf`, then
-restarts the portal. lunar tells the apps apart by the program behind each request. Apps that were
-already open may need a restart before they show the new picker. On Hyprland, a `lunar-picker` window
+backend for FileChooser only in `~/.local/share/xdg-desktop-portal/portals`, with a systemd drop-in
+pointing the portal at that folder. With that drop-in set, the portal reads its config only from that
+folder, so the routing goes there too: `<desktop>-portals.conf` (your own or the system's, plus the
+FileChooser line), and the same in `portals.conf` for logins where the portal starts before the
+desktop name is known. Then it restarts the portal. lunar tells the apps apart by the program behind
+each request. Apps that were already open may need a restart before they show the new picker. On Hyprland, a `lunar-picker` window
 rule (title ends in "— Lunar") floats pickers centred at 1240×780.
 
 ## Layout
